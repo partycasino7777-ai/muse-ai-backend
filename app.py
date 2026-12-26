@@ -1,6 +1,6 @@
 """MUSE AI COMPANY backend (starter) - stdlib only, fits Render free tier.
 No secrets, no real-money payments. Sandbox/catalog API only."""
-import json, os, secrets, threading, time
+import json, os, secrets, threading, time, urllib.request, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone, timedelta
 try:
@@ -23,6 +23,50 @@ PRODUCTS = [
 ORDERS = {}
 LOCK = threading.Lock()
 
+
+# --- Permanent order storage: Neon Postgres over its HTTP SQL API (stdlib only).
+# DATABASE_URL comes from the host environment; never hardcode it.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_db_ready = False
+
+def _neon_sql(query, params=None):
+    host = urllib.parse.urlparse(DATABASE_URL).hostname
+    req = urllib.request.Request(
+        f"https://{host}/sql",
+        data=json.dumps({"query": query, "params": params or []}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Neon-Connection-String": DATABASE_URL})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read() or b"{}")
+
+def _db_init():
+    global _db_ready
+    if not DATABASE_URL or _db_ready:
+        return bool(DATABASE_URL)
+    _neon_sql("CREATE TABLE IF NOT EXISTS orders ("
+              "order_id TEXT PRIMARY KEY, status TEXT, total_usd INT, "
+              "total_stars INT, contact TEXT, data JSONB, created_at TIMESTAMPTZ DEFAULT now())")
+    _db_ready = True
+    return True
+
+def db_save_order(order):
+    if not _db_init():
+        return False
+    _neon_sql("INSERT INTO orders (order_id,status,total_usd,total_stars,contact,data) "
+              "VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT (order_id) DO NOTHING",
+              [order["order_id"], order["status"], order["total_usd"],
+               order["total_stars"], order.get("contact", ""), json.dumps(order)])
+    return True
+
+def db_get_order(oid):
+    if not _db_init():
+        return None
+    rows = _neon_sql("SELECT data FROM orders WHERE order_id=$1", [oid]).get("rows") or []
+    if not rows:
+        return None
+    data = rows[0].get("data")
+    return json.loads(data) if isinstance(data, str) else data
+
 def payload(path):
     now = datetime.now(TZ).isoformat()
     if path in ("/", "/health"):
@@ -31,7 +75,7 @@ def payload(path):
                 "time_us_east": now, "uptime_seconds": int(time.time() - START)}
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
-                "payments": "disabled-sandbox-only", "time_us_east": now,
+                "payments": "disabled-sandbox-only", "order_storage": "postgres" if DATABASE_URL else "memory", "time_us_east": now,
                 "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
@@ -55,8 +99,13 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path.startswith("/api/orders/"):
             oid = path.rsplit("/", 1)[-1]
-            with LOCK:
-                order = ORDERS.get(oid)
+            try:
+                order = db_get_order(oid)
+            except Exception:
+                order = None
+            if order is None:
+                with LOCK:
+                    order = ORDERS.get(oid)
             self._send(order or {"error": "order not found"}, 200 if order else 404)
             return
         data = payload(path)
@@ -89,6 +138,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         with LOCK:
             ORDERS[order["order_id"]] = order
+        try:
+            order["stored"] = "postgres" if db_save_order(order) else "memory"
+        except Exception:
+            order["stored"] = "memory"
         self._send(order, 201)
     def log_message(self, *args):
         pass
