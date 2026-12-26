@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: muse-ai-backend
+    runtime: docker
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    envVars:
+      - key: TZ
+        value: America/New_York
