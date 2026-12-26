@@ -1,6 +1,6 @@
 """MUSE AI COMPANY backend (starter) - stdlib only, fits Render free tier.
 No secrets, no real-money payments. Sandbox/catalog API only."""
-import json, os, time
+import json, os, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone, timedelta
 try:
@@ -11,15 +11,17 @@ except Exception:
 START = time.time()
 
 PRODUCTS = [
-    {"id": 1, "name": "Facebook Page Setup + Optimization", "price_usd": 15, "price_stars": 750},
-    {"id": 2, "name": "Social Media Management Monthly", "price_usd": 99, "price_stars": 4950},
-    {"id": 3, "name": "Facebook Ads Campaign Setup", "price_usd": 30, "price_stars": 1500},
-    {"id": 4, "name": "Business Intro Video", "price_usd": 10, "price_stars": 500},
-    {"id": 5, "name": "Logo + Brand Kit", "price_usd": 20, "price_stars": 1000},
-    {"id": 6, "name": "30-Day Content Pack", "price_usd": 25, "price_stars": 1250},
-    {"id": 7, "name": "Telegram Shop Setup", "price_usd": 50, "price_stars": 2500},
-    {"id": 8, "name": "Marketing Consultation (1 hour)", "price_usd": 20, "price_stars": 1000},
+    {"id": "fb-page-setup", "name": "Facebook Page Setup + Optimization", "desc": "Professional page setup, cover, about, CTA button, basic SEO.", "price_usd": 15, "price_stars": 750, "type": "service"},
+    {"id": "social-media-monthly", "name": "Social Media Management (Monthly)", "desc": "Content plan, posts, captions and page management for one month.", "price_usd": 99, "price_stars": 4950, "type": "service"},
+    {"id": "ad-campaign", "name": "Facebook Ads Campaign Setup", "desc": "Campaign structure, audience targeting and ad copy. Ad budget not included.", "price_usd": 30, "price_stars": 1500, "type": "service"},
+    {"id": "intro-video", "name": "Business Intro Video (Vertical)", "desc": "Short vertical intro video for your page, with voiceover and captions.", "price_usd": 10, "price_stars": 500, "type": "digital"},
+    {"id": "logo-branding", "name": "Logo + Brand Kit", "desc": "Logo, cover photo and brand colors for your business page.", "price_usd": 20, "price_stars": 1000, "type": "digital"},
+    {"id": "content-pack-30", "name": "30-Day Content Pack", "desc": "30 post ideas with captions and hashtags for your niche.", "price_usd": 25, "price_stars": 1250, "type": "digital"},
+    {"id": "telegram-shop-setup", "name": "Telegram Shop Setup", "desc": "Your own Telegram bot shop with Stars + crypto payment setup.", "price_usd": 50, "price_stars": 2500, "type": "service"},
+    {"id": "marketing-consultation", "name": "Digital Marketing Consultation (1 hour)", "desc": "One-to-one session: page audit, growth plan and ad strategy.", "price_usd": 20, "price_stars": 1000, "type": "service"},
 ]
+ORDERS = {}
+LOCK = threading.Lock()
 
 def payload(path):
     now = datetime.now(TZ).isoformat()
@@ -30,26 +32,64 @@ def payload(path):
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
                 "payments": "disabled-sandbox-only", "time_us_east": now,
-                "endpoints": ["/health", "/api/status", "/api/products"]}
+                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
                 "currency": ["USD", "Telegram Stars"], "mode": "sandbox"}
     return None
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = self.path.split("?")[0].rstrip("/") or "/"
-        data = payload(path)
-        if data is None:
-            body, code = b'{"error":"not found"}', 404
-        else:
-            body, code = json.dumps(data).encode(), 200
+    def _send(self, data, code=200):
+        body = json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def do_OPTIONS(self):
+        self._send({"ok": True})
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path.startswith("/api/orders/"):
+            oid = path.rsplit("/", 1)[-1]
+            with LOCK:
+                order = ORDERS.get(oid)
+            self._send(order or {"error": "order not found"}, 200 if order else 404)
+            return
+        data = payload(path)
+        self._send(data or {"error": "not found"}, 200 if data else 404)
+    def do_POST(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path != "/api/orders":
+            self._send({"error": "not found"}, 404); return
+        try:
+            length = min(int(self.headers.get("Content-Length", 0)), 16384)
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._send({"error": "invalid json"}, 400); return
+        items = req.get("items")
+        if not isinstance(items, list) or not items or len(items) > 20:
+            self._send({"error": "items must be a non-empty list"}, 400); return
+        by_id = {p["id"]: p for p in PRODUCTS}
+        chosen = [by_id.get(str(i)) for i in items]
+        if any(c is None for c in chosen):
+            self._send({"error": "unknown product id"}, 400); return
+        order = {
+            "order_id": "MUSE-" + secrets.token_hex(4).upper(),
+            "status": "pending_payment", "mode": "sandbox",
+            "items": [{"id": c["id"], "name": c["name"], "price_usd": c["price_usd"], "price_stars": c["price_stars"]} for c in chosen],
+            "total_usd": sum(c["price_usd"] for c in chosen),
+            "total_stars": sum(c["price_stars"] for c in chosen),
+            "contact": str(req.get("contact", ""))[:200],
+            "created_us_east": datetime.now(TZ).isoformat(),
+            "note": "Sandbox order. Pay via Telegram Stars in the bot, or crypto in bot chat.",
+        }
+        with LOCK:
+            ORDERS[order["order_id"]] = order
+        self._send(order, 201)
     def log_message(self, *args):
         pass
 
