@@ -194,5 +194,12 @@ if __name__ == "__main__":
             income_cloud.start_scheduler()
         except Exception:
             pass
+    if telegram_webhook is not None:
+        def _auto_webhook():
+            try:
+                print(telegram_webhook.maybe_auto_setup_webhook(), flush=True)
+            except Exception as e:
+                print("auto webhook error:", e, flush=True)
+        threading.Thread(target=_auto_webhook, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

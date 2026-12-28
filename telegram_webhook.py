@@ -83,6 +83,25 @@ def webhook_enabled():
     return bool(_env("TELEGRAM_WEBHOOK_SECRET") and _env("TG_TOKEN"))
 
 
+def maybe_auto_setup_webhook():
+    """On startup, if owner set TELEGRAM_RECEIVER=cloud plus TG_TOKEN and
+    TELEGRAM_WEBHOOK_SECRET in host env, register the webhook directly.
+    This avoids needing the admin token shared anywhere. Returns status."""
+    if _env("TELEGRAM_RECEIVER").lower() != "cloud":
+        return "skipped: receiver is phone"
+    if not webhook_enabled():
+        return "skipped: TG_TOKEN/TELEGRAM_WEBHOOK_SECRET not set"
+    try:
+        tg_call("setWebhook",
+                url=public_base() + "/telegram/webhook",
+                secret_token=_env("TELEGRAM_WEBHOOK_SECRET"),
+                allowed_updates=["message", "callback_query"],
+                drop_pending_updates=False)
+        return "webhook set"
+    except Exception as e:
+        return f"webhook setup failed: {e}"
+
+
 def tg_call(method, **kw):
     """Telegram Bot API call. Token from env, never logged.
     Tests monkeypatch this function."""
