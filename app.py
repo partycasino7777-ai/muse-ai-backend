@@ -9,6 +9,14 @@ try:
 except Exception:
     TZ = timezone(timedelta(hours=-5), "EST")
 START = time.time()
+try:
+    import income_cloud
+except Exception:  # income module must never break shop/orders
+    income_cloud = None
+try:
+    import telegram_webhook
+except Exception:  # webhook must never break shop/orders
+    telegram_webhook = None
 
 PRODUCTS = [
     {"id": "fb-page-setup", "name": "Facebook Page Setup + Optimization", "desc": "Professional page setup, cover, about, CTA button, basic SEO.", "price_usd": 15, "price_stars": 750, "type": "service"},
@@ -76,7 +84,7 @@ def payload(path):
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
                 "payments": "disabled-sandbox-only", "order_storage": "postgres" if DATABASE_URL else "memory", "time_us_east": now,
-                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>"]}
+                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
                 "currency": ["USD", "Telegram Stars"], "mode": "sandbox"}
@@ -89,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Income-Admin")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -97,6 +105,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send({"ok": True})
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
+        if path.startswith("/api/income"):
+            if income_cloud is None:
+                self._send({"error": "income module unavailable"}, 503); return
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            code, data = income_cloud.handle("GET", path, query, None, dict(self.headers))
+            self._send(data, code); return
+        if path.startswith("/api/telegram"):
+            if telegram_webhook is None:
+                self._send({"error": "webhook module unavailable"}, 503); return
+            code, data = telegram_webhook.handle_admin("GET", path, dict(self.headers))
+            self._send(data, code); return
         if path.startswith("/api/orders/"):
             oid = path.rsplit("/", 1)[-1]
             try:
@@ -112,6 +131,29 @@ class Handler(BaseHTTPRequestHandler):
         self._send(data or {"error": "not found"}, 200 if data else 404)
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
+        if path == "/telegram/webhook" or path.startswith("/api/telegram"):
+            if telegram_webhook is None:
+                self._send({"error": "webhook module unavailable"}, 503); return
+            try:
+                length = min(int(self.headers.get("Content-Length", 0)), 262144)
+                req = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self._send({"error": "invalid json"}, 400); return
+            if path == "/telegram/webhook":
+                code, data = telegram_webhook.handle_webhook(dict(self.headers), req)
+            else:
+                code, data = telegram_webhook.handle_admin("POST", path, dict(self.headers))
+            self._send(data, code); return
+        if path.startswith("/api/income"):
+            if income_cloud is None:
+                self._send({"error": "income module unavailable"}, 503); return
+            try:
+                length = min(int(self.headers.get("Content-Length", 0)), 65536)
+                req = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self._send({"error": "invalid json"}, 400); return
+            code, data = income_cloud.handle("POST", path, {}, req, dict(self.headers))
+            self._send(data, code); return
         if path != "/api/orders":
             self._send({"error": "not found"}, 404); return
         try:
@@ -147,5 +189,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 if __name__ == "__main__":
+    if income_cloud is not None:
+        try:
+            income_cloud.start_scheduler()
+        except Exception:
+            pass
     port = int(os.environ.get("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
