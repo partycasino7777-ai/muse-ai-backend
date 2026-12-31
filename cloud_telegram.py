@@ -100,8 +100,57 @@ def _fmt_time_ms(ms):
 # --------------------------------------------------------------------------
 # Telegram send (owner only). Token from env per call, never logged.
 # --------------------------------------------------------------------------
+ADMIN_CHATS_KEY = "__admin_chats__"
+_DEFAULT_ADMIN_USERS = {"chimesell1"}
+
+
+def _admin_usernames(env):
+    users = set(_DEFAULT_ADMIN_USERS)
+    for part in str(env.get("TG_ADMIN_USERS", "")).split(","):
+        part = part.strip().lstrip("@").lower()
+        if part:
+            users.add(part)
+    return users
+
+
+def register_admin_chat(chat_id, username, env=None):
+    """Owner's other account (@chimesell1) messaged the bot: remember
+    its chat id so notifications go there too. Returns True if saved."""
+    env = _env(env)
+    name = str(username or "").strip().lstrip("@").lower()
+    if not chat_id or name not in _admin_usernames(env):
+        return False
+    try:
+        state = make_mail_state(env)[0]
+        marker = state.get_marker(ADMIN_CHATS_KEY) or {}
+        chats = [str(c) for c in marker.get("chats", [])]
+        if str(chat_id) not in chats:
+            chats.append(str(chat_id))
+            state.save_marker(ADMIN_CHATS_KEY, {"chats": chats})
+        return True
+    except Exception:
+        return False
+
+
+def _notify_chats(env):
+    chats = []
+    for raw in [env.get("TG_CHAT", "")] + \
+            str(env.get("TG_ADMIN_CHATS", "")).split(","):
+        raw = str(raw).strip()
+        if raw and raw not in chats:
+            chats.append(raw)
+    try:
+        marker = make_mail_state(env)[0].get_marker(ADMIN_CHATS_KEY) or {}
+        for c in marker.get("chats", []):
+            if str(c) not in chats:
+                chats.append(str(c))
+    except Exception:
+        pass
+    return chats
+
+
 def notify_owner(text, env=None, send=None):
-    """Send one message to TG_CHAT. Returns True/False, never raises."""
+    """Send to TG_CHAT + registered admin chats. True if any sent."""
     env = _env(env)
     if send is not None:
         try:
@@ -110,18 +159,22 @@ def notify_owner(text, env=None, send=None):
         except Exception:
             return False
     token = str(env.get("TG_TOKEN", "")).strip()
-    chat = str(env.get("TG_CHAT", "")).strip()
-    if not token or not chat:
+    chats = _notify_chats(env)
+    if not token or not chats:
         return False
-    try:
-        data = urllib.parse.urlencode(
-            {"chat_id": chat, "text": text[:4000]}).encode()
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendMessage", data=data)
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return bool(json.loads(r.read() or b"{}").get("ok"))
-    except Exception:
-        return False
+    sent = False
+    for chat in chats:
+        try:
+            data = urllib.parse.urlencode(
+                {"chat_id": chat, "text": text[:4000]}).encode()
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=data)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                sent = bool(json.loads(r.read() or b"{}").get("ok")) or sent
+        except Exception:
+            continue
+    return sent
 
 
 class TelegramNotifyBot:

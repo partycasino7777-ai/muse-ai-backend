@@ -320,6 +320,12 @@ def handle_message(msg):
     cmd = parts[0].split("@")[0].lower() if parts else ""
     arg = parts[1] if len(parts) > 1 else ""
     owner = _is_owner(chat_id, msg.get("from"))
+    if owner and cloud_telegram is not None:
+        try:
+            cloud_telegram.register_admin_chat(
+                chat_id, (msg.get("from") or {}).get("username"))
+        except Exception:
+            pass
 
     if cmd in ("/start", "/help"):
         _send(chat_id, HELP_OWNER if owner else HELP_PUBLIC)
@@ -398,6 +404,12 @@ def handle_callback(cb):
         except Exception:
             pass
 
+    if cloud_telegram is not None:
+        try:
+            cloud_telegram.register_admin_chat(
+                chat_id, (cb.get("from") or {}).get("username"))
+        except Exception:
+            pass
     if not _is_owner(chat_id, cb.get("from")):
         answer("Owner only")
         return "rejected: non-owner"
