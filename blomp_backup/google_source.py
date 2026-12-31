@@ -42,6 +42,13 @@ class GoogleDriveSource:
         self._token = None
         self._token_exp = 0
         self._usage_cache = None
+        # per-file download cap (bytes); service sets it per run.
+        # None = no cap (legacy direct use).
+        self.max_bytes = None
+
+    @property
+    def slot(self):
+        return getattr(self.account, "index", None)
 
     def _access_token(self):
         if self._token and time.time() < self._token_exp - 60:
@@ -54,7 +61,10 @@ class GoogleDriveSource:
         }, timeout=30)
         data = r.json()
         if r.status_code != 200 or "access_token" not in data:
-            raise RuntimeError(f"Google token refresh failed ({r.status_code}): {data}")
+            from .google_errors import google_http_error
+            raise google_http_error("Google token refresh", r)
+        from .google_errors import log_granted_scopes
+        log_granted_scopes(self.slot, data.get("scope"))
         self._token = data["access_token"]
         self._token_exp = time.time() + int(data.get("expires_in", 3600))
         return self._token
@@ -68,7 +78,8 @@ class GoogleDriveSource:
             r = self.http.get(f"{DRIVE_BASE}/about", headers=self._headers(),
                               params={"fields": "storageQuota,user(emailAddress)"}, timeout=30)
             if r.status_code != 200:
-                raise RuntimeError(f"Google about failed ({r.status_code}): {r.text[:200]}")
+                from .google_errors import google_http_error
+                raise google_http_error("Google about", r)
             q = r.json().get("storageQuota", {})
             used = int(q.get("usage", 0))
             limit = int(q.get("limit", 0) or 0) or self.account.quota_bytes
@@ -103,7 +114,8 @@ class GoogleDriveSource:
             r = self.http.get(f"{DRIVE_BASE}/files", headers=self._headers(),
                               params=params, timeout=60)
             if r.status_code != 200:
-                raise RuntimeError(f"Google Drive list failed ({r.status_code}): {r.text[:200]}")
+                from .google_errors import google_http_error
+                raise google_http_error("Google Drive list", r)
             data = r.json()
             for f in data.get("files", []):
                 if f.get("mimeType") == "application/vnd.google-apps.folder":
@@ -120,15 +132,42 @@ class GoogleDriveSource:
 
     def download(self, file_id, mime="") -> bytes:
         if mime in EXPORT_MIME:
-            r = self.http.get(f"{DRIVE_BASE}/files/{file_id}/export",
-                              headers=self._headers(),
-                              params={"mimeType": EXPORT_MIME[mime]}, timeout=600)
+            url = f"{DRIVE_BASE}/files/{file_id}/export"
+            params = {"mimeType": EXPORT_MIME[mime]}
         else:
-            r = self.http.get(f"{DRIVE_BASE}/files/{file_id}",
-                              headers=self._headers(),
-                              params={"alt": "media"}, timeout=600)
+            url = f"{DRIVE_BASE}/files/{file_id}"
+            params = {"alt": "media"}
+        try:  # stream so the size cap can abort before RAM fills
+            r = self.http.get(url, headers=self._headers(), params=params,
+                              timeout=600, stream=True)
+        except TypeError:  # minimal fake http in tests
+            r = self.http.get(url, headers=self._headers(), params=params,
+                              timeout=600)
         if r.status_code != 200:
-            raise RuntimeError(f"Google Drive download failed ({r.status_code})")
+            from .google_errors import google_http_error
+            raise google_http_error("Google Drive download", r)
+        if self.max_bytes:
+            from .google_errors import OversizeError
+            declared = 0
+            try:
+                declared = int((getattr(r, "headers", {}) or {})
+                               .get("Content-Length") or 0)
+            except Exception:
+                declared = 0
+            if declared > self.max_bytes:
+                raise OversizeError(declared, self.max_bytes)
+            if hasattr(r, "iter_content"):
+                chunks, total = [], 0
+                for chunk in r.iter_content(256 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > self.max_bytes:
+                        raise OversizeError(total, self.max_bytes)
+                    chunks.append(chunk)
+                return b"".join(chunks)
+            if len(r.content) > self.max_bytes:
+                raise OversizeError(len(r.content), self.max_bytes)
         return r.content
 
     def delete(self, file_id):
@@ -136,6 +175,7 @@ class GoogleDriveSource:
         r = self.http.delete(f"{DRIVE_BASE}/files/{file_id}",
                              headers=self._headers(), timeout=60)
         if r.status_code not in (200, 204):
-            raise RuntimeError(f"Google Drive delete failed ({r.status_code}): {r.text[:200]}")
+            from .google_errors import google_http_error
+            raise google_http_error("Google Drive delete", r)
         self._usage_cache = None
         return True

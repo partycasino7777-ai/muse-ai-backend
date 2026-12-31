@@ -17,7 +17,20 @@ class State:
         cols={r[1] for r in self.db.execute("PRAGMA table_info(backups)")}
         if "location" not in cols:
             self.db.execute("ALTER TABLE backups ADD COLUMN location TEXT DEFAULT 'blomp'")
+        # Gmail API ids already backed up: lets a capped run skip known
+        # mail WITHOUT downloading it again (header Message-ID dedupe
+        # alone forced a fetch first). Failed/oversize ids are never
+        # recorded here, so they retry on a later run.
+        self.db.execute("CREATE TABLE IF NOT EXISTS gmail_api_ids(gmail_id TEXT PRIMARY KEY, message_id TEXT, ts REAL)")
         self.db.commit()
+    def known_gmail_ids(self):
+        return {row[0] for row in self.db.execute("SELECT gmail_id FROM gmail_api_ids")}
+    def record_gmail_id(self, gmail_id, message_id=""):
+        if not gmail_id: return
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO gmail_api_ids VALUES(?,?,?)",
+                            (str(gmail_id), message_id or "", time.time()))
+            self.db.commit()
     def record(self, r):
         # failed items are NOT recorded, so the next run retries them
         if r.get("skipped") or r.get("failed"): return

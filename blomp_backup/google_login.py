@@ -223,8 +223,8 @@ def exchange_code(http, code, client_id, client_secret, redirect_uri):
     }, timeout=30)
     data = r.json()
     if r.status_code != 200 or "access_token" not in data:
-        raise RuntimeError(f"Google code exchange failed ({r.status_code}): "
-                           f"{data.get('error', 'unknown')}")
+        from .google_errors import google_http_error
+        raise google_http_error("Google code exchange", r)
     return data  # access_token, refresh_token (with offline+consent), scope...
 
 
@@ -232,11 +232,13 @@ def fetch_userinfo(http, access_token):
     r = http.get(USERINFO_URL,
                  headers={"Authorization": f"Bearer {access_token}"}, timeout=30)
     if r.status_code != 200:
-        raise RuntimeError(f"Google userinfo failed ({r.status_code})")
+        from .google_errors import google_http_error
+        raise google_http_error("Google userinfo", r)
     return r.json()
 
 
-def refresh_access_token(http, client_id, client_secret, refresh_token):
+def refresh_access_token(http, client_id, client_secret, refresh_token,
+                         slot=None):
     r = http.post(TOKEN_URL, data={
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -245,8 +247,12 @@ def refresh_access_token(http, client_id, client_secret, refresh_token):
     }, timeout=30)
     data = r.json()
     if r.status_code != 200 or "access_token" not in data:
-        raise RuntimeError(f"Google token refresh failed ({r.status_code}): "
-                           f"{data.get('error', 'unknown')}")
+        from .google_errors import google_http_error
+        raise google_http_error("Google token refresh", r)
+    # scope NAMES only (never the token): diagnoses 403
+    # insufficientPermissions from logs
+    from .google_errors import log_granted_scopes
+    log_granted_scopes(slot, data.get("scope"))
     return data["access_token"]
 
 

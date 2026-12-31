@@ -67,6 +67,32 @@ class Config:
     # refresh tokens come from /login/dropbox OAuth (Neon) or env fallback
     dropbox_app_key:str=""; dropbox_app_secret:str=""
     public_base_url:str=""; google_tokens_file:str="tokens.json"
+    # Batch caps per backup run (Render free = 512MB RAM; sources can be
+    # 100GB+). Registry dedupe makes repeated /backup continue in
+    # batches. Env: BACKUP_MAX_MESSAGES_PER_ACCOUNT (100),
+    # BACKUP_MAX_DRIVE_FILES_PER_RUN (10), BACKUP_MAX_FILE_MB (50) or
+    # BACKUP_MAX_FILE_BYTES. Oversize items are skipped, never deleted.
+    backup_max_messages_per_account:int=100
+    backup_max_drive_files_per_run:int=10
+    backup_max_file_bytes:int=50*1024*1024
+    backup_max_list_ids:int=5000  # Gmail ids listed per account/run
+
+def _env_int(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(os.getenv(name, "") or default)))
+    except Exception:
+        return default
+
+def _max_file_bytes():
+    raw=os.getenv("BACKUP_MAX_FILE_BYTES","").strip()
+    if raw:
+        try: return max(1024*1024, min(2*1024**3, int(raw)))
+        except Exception: pass
+    try:
+        mb=float(os.getenv("BACKUP_MAX_FILE_MB","") or 50)
+    except Exception:
+        mb=50
+    return int(max(1, min(2048, mb))*1024*1024)
 
 def load_config(env_file=".env"):
     load_env_file(env_file)
@@ -143,4 +169,10 @@ def load_config(env_file=".env"):
         google_client_id=shared_cid, google_client_secret=shared_secret,
         dropbox_app_key=shared_dbx_key, dropbox_app_secret=shared_dbx_secret,
         public_base_url=os.getenv("PUBLIC_BASE_URL","").rstrip("/"),
-        google_tokens_file=tokens_file)
+        google_tokens_file=tokens_file,
+        backup_max_messages_per_account=_env_int(
+            "BACKUP_MAX_MESSAGES_PER_ACCOUNT",100,1,10000),
+        backup_max_drive_files_per_run=_env_int(
+            "BACKUP_MAX_DRIVE_FILES_PER_RUN",10,1,10000),
+        backup_max_file_bytes=_max_file_bytes(),
+        backup_max_list_ids=_env_int("BACKUP_MAX_LIST_IDS",5000,100,100000))

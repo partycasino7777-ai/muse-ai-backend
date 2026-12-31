@@ -3,6 +3,7 @@ from .storage import (BlompStorage, pick_account, rank_destinations,
                       put_verified, short_error, transfer, large_files,
                       sha256_bytes)
 from .gmail_backup import GmailBackup, safe_name
+from .google_errors import is_invalid_grant, OversizeError
 from .state import State
 
 def human(n):
@@ -80,38 +81,98 @@ class BackupService:
         return alerts
 
     # -- Gmail -> chosen cloud ---------------------------------------------
-    def run_backup(self, limit=None, since=None):
+    def run_backup(self, limit=None, since=None, progress=None):
         """Per-account and per-item failures are counted, never fatal:
         one broken account/destination must not abort the whole run.
-        Result adds "failed" (items + accounts) and sanitized
-        "first_error" alongside the original keys."""
+        Batch caps from config (messages/account, file bytes) bound
+        memory/time; registry dedupe makes the next run continue.
+        invalid_grant flags the slot needs_relogin (token kept, other
+        accounts continue). progress(slot, stats) is called after each
+        account's Gmail phase; callback errors are swallowed."""
         total=[]; covered=set(); account_failures=[]
-        jobs=[]
+        needs_relogin=[]; account_stats=[]; skipped_large=[]
+        cap_hit=False
+        max_messages=(limit if limit is not None else
+                      getattr(self.config,"backup_max_messages_per_account",100))
+        max_file_bytes=getattr(self.config,"backup_max_file_bytes",
+                               50*1024*1024)
+        jobs=[]  # (GmailBackup, slot)
         # accounts connected via multiple Google login: Gmail API, no app password
         for ga in getattr(self.config,"google",[]) or []:
             if not getattr(ga,"refresh_token",""): continue
             from .config import GmailAccount
-            jobs.append(GmailBackup(GmailAccount(ga.index,ga.email,""),self.storages,
-                           imap_factory=self.gmail_factory,
-                           large_file_mb=self.config.large_file_mb,
-                           overflow_threshold_pct=self.config.overflow_threshold_pct,
-                           google_account=ga))
+            jobs.append((GmailBackup(
+                GmailAccount(ga.index,ga.email,""),self.storages,
+                imap_factory=self.gmail_factory,
+                large_file_mb=self.config.large_file_mb,
+                overflow_threshold_pct=self.config.overflow_threshold_pct,
+                google_account=ga, max_messages=max_messages,
+                max_file_bytes=max_file_bytes,
+                max_list_ids=getattr(self.config,"backup_max_list_ids",5000),
+                slot=ga.index), ga.index))
             covered.add((ga.email or "").lower())
         for g in self.config.gmail:
             if (g.email or "").lower() in covered: continue  # API already did it
-            jobs.append(GmailBackup(g,self.storages,imap_factory=self.gmail_factory,
-                           large_file_mb=self.config.large_file_mb,
-                           overflow_threshold_pct=self.config.overflow_threshold_pct))
-        for gb in jobs:
+            jobs.append((GmailBackup(
+                g,self.storages,imap_factory=self.gmail_factory,
+                large_file_mb=self.config.large_file_mb,
+                overflow_threshold_pct=self.config.overflow_threshold_pct,
+                max_messages=max_messages, max_file_bytes=max_file_bytes,
+                slot=getattr(g,"index",None)), getattr(g,"index",None)))
+        known_ids=self.state.known_ids()
+        known_gmail_ids=(self.state.known_gmail_ids()
+                         if hasattr(self.state,"known_gmail_ids") else set())
+        for gb,slot in jobs:
+            results=[]; raised=False
             try:
                 results=gb.backup(since=since,limit=limit,
-                                  known_ids=self.state.known_ids())
+                                  known_ids=known_ids,
+                                  known_gmail_ids=known_gmail_ids)
             except Exception as e:
+                raised=True
                 traceback.print_exc()
-                account_failures.append(short_error(e)); continue
-            for r in results: self.state.record(r)
+                if is_invalid_grant(e):
+                    # token expired/revoked: flag slot, keep stored
+                    # token, skip this account, continue others
+                    if slot is not None and slot not in needs_relogin:
+                        needs_relogin.append(slot)
+                account_failures.append(short_error(e))
+                results=getattr(gb,"_partial_results",[]) or []
+            stats=dict(getattr(gb,"last_stats",{}) or {})
+            stats.setdefault("slot",slot)
+            if stats.get("needs_relogin") and slot is not None \
+                    and slot not in needs_relogin:
+                needs_relogin.append(slot)
+            if stats.get("account_error") and not raised:
+                # repeated-fetch-failure abort (no exception raised):
+                # count once as an account failure
+                account_failures.append(stats["account_error"])
+            account_stats.append(stats)
+            cap_hit=cap_hit or bool(stats.get("cap_hit"))
+            for r in results:
+                self.state.record(r)
+                # remember Gmail API id for verified/skipped mail so
+                # later capped runs skip it without downloading;
+                # failed/oversize stay unrecorded -> retried later
+                if r.get("gmail_id") and not r.get("failed") \
+                        and not r.get("skipped_large"):
+                    if hasattr(self.state,"record_gmail_id"):
+                        self.state.record_gmail_id(r["gmail_id"],
+                                                   r.get("message_id",""))
+                    known_gmail_ids.add(r["gmail_id"])
+                if r.get("message_id"):
+                    known_ids.add(r["message_id"])
+                if r.get("skipped_large"):
+                    skipped_large.append({"name":r.get("name") or
+                                          r.get("message_id"),
+                                          "size":r.get("size",0),
+                                          "slot":slot})
             total+=results
-        new=[r for r in total if not r.get("skipped") and not r.get("failed")]
+            if progress is not None:
+                try: progress(slot,stats)
+                except Exception: pass
+        new=[r for r in total if not r.get("skipped") and not r.get("failed")
+             and not r.get("skipped_large")]
         failed_items=[r for r in total if r.get("failed")]
         first_error=None
         if failed_items:
@@ -128,7 +189,13 @@ class BackupService:
                 "first_error":first_error,
                 "verified":sum(1 for r in new if r.get("verified")),
                 "large_attachments":sum(1 for r in new
-                                        for a in r.get("attachments",[]) if a["large"])}
+                                        for a in r.get("attachments",[]) if a["large"]),
+                "skipped_large":skipped_large,
+                "cap_hit":cap_hit,
+                "needs_relogin":needs_relogin,
+                "accounts":account_stats,
+                "max_file_bytes":max_file_bytes,
+                "max_messages_per_account":max_messages}
 
     def google_login_report(self):
         """Connected Google accounts + one login link per slot (Telegram /google)."""
@@ -152,25 +219,66 @@ class BackupService:
     # -- Google Drive -> chosen cloud ---------------------------------------
     def transfer_google_drive(self, limit=None):
         """Move Drive files OUT to the destination with most free space.
-        Originals are NOT deleted here; cleanup is separately gated."""
-        moved=[]; skipped=0; failed=[]
+        Originals are NOT deleted here; cleanup is separately gated.
+        Batch caps: at most backup_max_drive_files_per_run files moved
+        per run (limit overrides), files over backup_max_file_bytes
+        are recorded skipped_large and never downloaded. invalid_grant
+        flags the slot needs_relogin and skips that account only."""
+        moved=[]; skipped=0; failed=[]; skipped_large=[]
+        needs_relogin=[]; cap_hit=False
+        cap=(limit if limit is not None else
+             getattr(self.config,"backup_max_drive_files_per_run",10))
+        max_file_bytes=getattr(self.config,"backup_max_file_bytes",
+                               50*1024*1024)
         for g in self.google_sources:
+            slot=getattr(g,"slot",None)
+            if slot is None:
+                slot=getattr(getattr(g,"account",None),"index",None)
+            try: g.max_bytes=max_file_bytes
+            except Exception: pass
             try:
                 done_ids=self.state.google_transferred_ids(g.label)
                 files=sorted(g.list_files(), key=lambda f:(f["modified"],-f["size"]))
             except Exception as e:
                 traceback.print_exc()
-                failed.append({"name":g.label,"reason":short_error(e)}); continue
+                if is_invalid_grant(e) and slot is not None \
+                        and slot not in needs_relogin:
+                    needs_relogin.append(slot)
+                failed.append({"name":g.label,"reason":short_error(e),
+                               "slot":slot}); continue
             for f in files:
-                if limit and len(moved)>=limit: break
                 if f["id"] in done_ids:
                     skipped+=1; continue
+                if max_file_bytes and (f.get("size") or 0)>max_file_bytes:
+                    # oversize: record, never download, original kept;
+                    # does not consume the moved-files batch cap
+                    skipped_large.append({"name":f["name"],
+                                          "size":f["size"],"slot":slot})
+                    continue
+                if cap is not None and len(moved)>=cap:
+                    cap_hit=True; break
                 try:
                     data=g.download(f["id"], f["mime"])
+                except OversizeError as e:
+                    skipped_large.append({"name":f["name"],
+                                          "size":e.size,"slot":slot})
+                    continue
                 except Exception as e:
                     traceback.print_exc()
-                    failed.append({"name":f["name"],"reason":short_error(e)})
+                    if is_invalid_grant(e):
+                        if slot is not None and slot not in needs_relogin:
+                            needs_relogin.append(slot)
+                        failed.append({"name":f["name"],
+                                       "reason":short_error(e),
+                                       "slot":slot})
+                        break  # rest of this account will fail too
+                    failed.append({"name":f["name"],"reason":short_error(e),
+                                   "slot":slot})
                     continue
+                if max_file_bytes and len(data)>max_file_bytes:
+                    skipped_large.append({"name":f["name"],
+                                          "size":len(data),"slot":slot})
+                    del data; continue
                 digest=sha256_bytes(data)
                 key=f"google-drive/{safe_name(g.label)}/{safe_name(f['name'])}"
                 # fallback: try destinations in rank order until one
@@ -179,18 +287,24 @@ class BackupService:
                 dst,verified,errors=put_verified(
                     self.storages, key, data,
                     self.config.overflow_threshold_pct, digest)
+                size=len(data); del data
                 if dst is None:
                     failed.append({"name":f["name"],
                         "reason":(errors[0] if errors else
                                   "all destinations failed")
-                                 + "; Google original kept"}); continue
+                                 + "; Google original kept",
+                        "slot":slot}); continue
                 self.state.record_google_transfer(g.label,f["id"],f["name"],dst,key,
-                                                  len(data),digest,verified)
-                moved.append({"name":f["name"],"key":key,"size":len(data),
+                                                  size,digest,verified)
+                moved.append({"name":f["name"],"key":key,"size":size,
                               "dst":dst.label,"provider":dst.provider,
                               "verified":True,"fallback_errors":errors})
         self.state.log_run("google-drive-transfer",f"{len(moved)} moved")
         return {"moved":moved,"skipped":skipped,"failed":failed,
+                "skipped_large":skipped_large,"cap_hit":cap_hit,
+                "needs_relogin":needs_relogin,
+                "max_file_bytes":max_file_bytes,
+                "max_drive_files_per_run":cap,
                 "pending_cleanup":len(self.state.google_pending_cleanup())}
 
     def cleanup_google_originals(self):
