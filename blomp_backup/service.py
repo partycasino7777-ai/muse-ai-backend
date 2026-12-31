@@ -107,7 +107,7 @@ class BackupService:
         base=(getattr(self.config,"public_base_url","") or "").rstrip("/")
         by_slot={a.index:a for a in getattr(self.config,"google",[]) or []}
         lines=["📧 Google account গুলো (multiple login):"]
-        for slot in range(1,6):
+        for slot in range(1,51):
             acc=by_slot.get(slot)
             link=f"{base}/login/google/{slot}" if base else f"/login/google/{slot}"
             if acc and acc.refresh_token:

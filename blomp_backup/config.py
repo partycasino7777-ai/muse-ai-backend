@@ -71,12 +71,12 @@ class Config:
 def load_config(env_file=".env"):
     load_env_file(env_file)
     blomp=[]
-    for i in range(1,6):
+    for i in range(1,11):
         email=os.getenv(f"BLOMP{i}_EMAIL","").strip()
         if email:
             blomp.append(BlompAccount(i,email,os.getenv(f"BLOMP{i}_ACCESS_KEY",""),os.getenv(f"BLOMP{i}_SECRET_KEY",""),float(os.getenv(f"BLOMP{i}_QUOTA_GB","20") or 20)))
     gmail=[]
-    for i in range(1,6):
+    for i in range(1,11):
         email=os.getenv(f"GMAIL{i}_EMAIL","").strip()
         if email:
             gmail.append(GmailAccount(i,email,os.getenv(f"GMAIL{i}_APP_PASSWORD","")))
@@ -94,7 +94,7 @@ def load_config(env_file=".env"):
         except Exception:
             stored={}
     google=[]
-    for i in range(1,6):
+    for i in range(1,51):
         if i in stored:
             google.append(GoogleAccount(i,stored[i].get("email",""),
                 shared_cid or os.getenv(f"GOOGLE{i}_CLIENT_ID","").strip(),
@@ -111,7 +111,7 @@ def load_config(env_file=".env"):
     dropbox=[]
     shared_dbx_key=os.getenv("DROPBOX_APP_KEY","").strip()
     shared_dbx_secret=os.getenv("DROPBOX_APP_SECRET","")
-    for i in range(1,6):
+    for i in range(1,11):
         # env account only when a refresh token is actually present;
         # app key alone must not create a broken destination (OAuth-
         # connected accounts are injected from the Neon token store)
@@ -122,7 +122,7 @@ def load_config(env_file=".env"):
                 email=os.getenv(f"DROPBOX{i}_EMAIL","").strip(),
                 folder=os.getenv(f"DROPBOX{i}_FOLDER","/blomp-backup") or "/blomp-backup"))
     terabox=[]
-    for i in range(1,6):
+    for i in range(1,11):
         if os.getenv(f"TERABOX{i}_COOKIE","").strip():
             terabox.append(TeraBoxAccount(i,os.getenv(f"TERABOX{i}_COOKIE",""),
                 float(os.getenv(f"TERABOX{i}_QUOTA_GB","1024") or 1024),

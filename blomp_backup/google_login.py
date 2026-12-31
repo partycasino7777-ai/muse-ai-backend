@@ -35,7 +35,7 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 DRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
-MAX_SLOTS = 5
+MAX_SLOTS = 50
 
 SCOPES = [
     "openid",
@@ -363,7 +363,7 @@ def make_handler(client_id, client_secret, public_base_url, store, http=None):
             elif path.startswith("/login/google/"):
                 tail = path.rsplit("/", 1)[-1]
                 if not tail.isdigit() or not 1 <= int(tail) <= MAX_SLOTS:
-                    self._send(400, "Slot 1-5 এর মধ্যে হতে হবে।")
+                    self._send(400, f"Slot 1-{MAX_SLOTS} এর মধ্যে হতে হবে।")
                     return
                 if not client_id:
                     self._send(500, "GOOGLE_CLIENT_ID set করা হয়নি। "
