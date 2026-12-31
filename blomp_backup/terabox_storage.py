@@ -20,6 +20,13 @@ except ImportError:
 from .storage import sha256_bytes
 
 BASE = "https://www.terabox.com"
+# His login may live on dm.terabox.com; the connect test tries both
+# hosts and, when dm wins, records it in the stored cookie string as
+# a pseudo-cookie (__tb_base=dm) that is stripped before any Cookie
+# header is sent. www is the default and needs no marker.
+BASES = {"www": "https://www.terabox.com",
+         "dm": "https://dm.terabox.com"}
+BASE_PSEUDO_COOKIE = "__tb_base"
 APP_ID = "250528"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
               "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -29,37 +36,91 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 class TeraBoxError(RuntimeError):
     """Session/API failure with a secret-free diagnostic code.
 
-    ``diag`` looks like ``[step: quota/list, errno: -6]`` or
-    ``[step: jstoken, http: 403]`` so a screenshot of the error page
-    is enough to diagnose, without ever echoing the cookie.
+    ``diag`` looks like ``[step: quota/list, host: www+dm, errno: -6]``
+    or ``[step: jstoken, http: 403]`` so a screenshot of the error
+    page is enough to diagnose, without ever echoing the cookie.
     """
 
-    def __init__(self, message, step="api", errno=None, http_status=None):
+    def __init__(self, message, step="api", errno=None, http_status=None,
+                 host=None):
         self.step = step
         self.errno = errno
         self.http_status = http_status
+        self.host = host
         if errno is not None:
             detail = f"errno: {errno}"
         elif http_status is not None:
             detail = f"http: {http_status}"
         else:
             detail = "no-jsToken"
-        self.diag = f"[step: {step}, {detail}]"
+        host_part = f"host: {host}, " if host else ""
+        self.diag = f"[step: {step}, {host_part}{detail}]"
         super().__init__(f"{message} {self.diag}")
 
 
-def parse_cookie_header(cookie):
-    """Ordered {name: value} from a Cookie header string (best effort)."""
-    out = {}
+def parse_cookie_pairs(cookie):
+    """[(name, value), ...] from a Cookie header, order and duplicate
+    names preserved (Cookie-Editor exports can carry two ndus entries:
+    the .terabox.com one and a Host Only dm one). Values are unquoted
+    and stripped of spaces a paste commonly adds."""
+    pairs = []
     for part in str(cookie or "").split(";"):
-        part = part.strip()
+        part = part.strip().rstrip(",")
         if "=" not in part:
             continue
         name, value = part.split("=", 1)
-        name, value = name.strip(), value.strip().strip("\"'")
-        if name and name not in out:
+        name = name.strip()
+        value = value.strip().strip("\"'").replace(" ", "").replace("\t", "")
+        if name:
+            pairs.append((name, value))
+    return pairs
+
+
+def parse_cookie_header(cookie):
+    """Ordered {name: value} from a Cookie header string (best effort,
+    first occurrence wins)."""
+    out = {}
+    for name, value in parse_cookie_pairs(cookie):
+        if name not in out:
             out[name] = value
     return out
+
+
+def ndus_candidates(cookie):
+    """All distinct ndus values in the header, in paste order."""
+    out = []
+    for name, value in parse_cookie_pairs(cookie):
+        if name == "ndus" and value and value not in out:
+            out.append(value)
+    return out
+
+
+def build_cookie_header(ndus, other_pairs):
+    """Single-ndus Cookie header: ndus plus the other cookies."""
+    pairs = [("ndus", ndus)] + [(n, v) for n, v in other_pairs
+                                if n != "ndus" and v]
+    return "; ".join(f"{name}={value}" for name, value in pairs)
+
+
+def split_base_cookie(cookie):
+    """(base_key, cookie_without_pseudo) — reads __tb_base=dm|www."""
+    base_key, kept = "www", []
+    for name, value in parse_cookie_pairs(cookie):
+        if name == BASE_PSEUDO_COOKIE:
+            if value in BASES:
+                base_key = value
+            continue
+        kept.append((name, value))
+    return base_key, "; ".join(f"{n}={v}" for n, v in kept if v)
+
+
+def with_base_cookie(cookie, base_key):
+    """Stored form: append __tb_base=dm when dm won (www = default,
+    no marker needed). The pseudo-cookie is never sent on the wire."""
+    _, clean = split_base_cookie(cookie)
+    if base_key in BASES and base_key != "www":
+        return f"{clean}; {BASE_PSEUDO_COOKIE}={base_key}"
+    return clean
 
 
 def extract_js_token(*texts):
@@ -91,8 +152,12 @@ class TeraBoxStorage:
     provider = "terabox"
     experimental = True
 
-    def __init__(self, account, http=None):
+    def __init__(self, account, http=None, base=None):
         self.account = account
+        stored_base, self.cookie_header = split_base_cookie(
+            getattr(account, "cookie", "") or "")
+        self.base_key = base if base in BASES else stored_base
+        self.base = BASES[self.base_key]
         self.label = getattr(account, "label", None) or f"terabox{account.index}"
         self.folder = (getattr(account, "folder", "") or "/blomp-backup").rstrip("/")
         self.http = http or requests
@@ -103,15 +168,15 @@ class TeraBoxStorage:
 
     # -- session ----------------------------------------------------------
     def _headers(self):
-        return {"Cookie": self.account.cookie,
+        return {"Cookie": self.cookie_header,
                 "User-Agent": USER_AGENT,
                 "Accept": "application/json, text/plain, */*",
                 "Accept-Language": "en-US,en;q=0.9",
-                "Referer": f"{BASE}/main"}
+                "Referer": f"{self.base}/main"}
 
     def _cookie_token(self):
         """jstoken/jstoken2 cookie from the stored header, if present."""
-        cookies = parse_cookie_header(self.account.cookie)
+        cookies = parse_cookie_header(self.cookie_header)
         for name in ("jstoken", "jstoken2", "jsToken"):
             value = cookies.get(name, "")
             if len(value) >= 8:
@@ -122,7 +187,7 @@ class TeraBoxStorage:
         """Fresh jsToken from /main (cached on success), or ''."""
         if self._js_token:
             return self._js_token
-        r = self.http.get(f"{BASE}/main?category=all",
+        r = self.http.get(f"{self.base}/main?category=all",
                           headers=self._headers(), timeout=30)
         if r.status_code != 200:
             raise TeraBoxError("TeraBox session page failed",
@@ -187,7 +252,7 @@ class TeraBoxStorage:
             if token:
                 p["jsToken"] = token
             p.update(params)
-            r = self.http.get(f"{BASE}{path}", headers=self._headers(),
+            r = self.http.get(f"{self.base}{path}", headers=self._headers(),
                               params=p, timeout=60)
             if r.status_code != 200:
                 last_http = r.status_code
@@ -276,7 +341,7 @@ class TeraBoxStorage:
         digest = sha256_bytes(data)
         block_md5 = hashlib.md5(data).hexdigest()
         pre = self.http.post(
-            f"{BASE}/api/precreate", headers=self._headers(),
+            f"{self.base}/api/precreate", headers=self._headers(),
             params=self._params(),
             data={"path": path, "size": str(len(data)), "isdir": "0",
                   "autoinit": "1", "block_list": json.dumps([block_md5]),
@@ -300,7 +365,7 @@ class TeraBoxStorage:
         if up.status_code != 200:
             raise RuntimeError(f"TeraBox upload failed ({up.status_code})")
         create = self.http.post(
-            f"{BASE}/api/create", headers=self._headers(), params=self._params(),
+            f"{self.base}/api/create", headers=self._headers(), params=self._params(),
             data={"path": path, "size": str(len(data)), "isdir": "0",
                   "uploadid": upload_id, "block_list": json.dumps([block_md5])},
             timeout=60)
@@ -331,7 +396,7 @@ class TeraBoxStorage:
         objs = [o for o in self.list_objects() if o["key"] == key]
         if not objs:
             return
-        r = self.http.post(f"{BASE}/api/filemanager", headers=self._headers(),
+        r = self.http.post(f"{self.base}/api/filemanager", headers=self._headers(),
                            params=self._params(opera="delete"),
                            data={"filelist": json.dumps([self._path(key)])}, timeout=60)
         if r.status_code != 200 or r.json().get("errno", 0) not in (0, None):
