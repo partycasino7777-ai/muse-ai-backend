@@ -1,10 +1,21 @@
-import os, time, traceback
+import logging, os, time, traceback
 from .storage import (BlompStorage, pick_account, rank_destinations,
                       put_verified, short_error, transfer, large_files,
                       sha256_bytes)
 from .gmail_backup import GmailBackup, GmailApiReader, safe_name
 from .google_errors import is_invalid_grant, OversizeError
 from .state import State
+
+# Transfer progress must be visible in Render logs (2026-12-31: a
+# /transfer run was killed by a redeploy and left no log trace).
+# Counts only -- never secret values, never mail content.
+logger = logging.getLogger("blomp_backup.service")
+if not logger.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    logger.addHandler(_h)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 def human(n):
     for u in ["B","KB","MB","GB","TB"]:
@@ -441,15 +452,20 @@ class BackupService:
         return out
 
     def run_transfer(self, progress=None, max_batches=6, pause_seconds=45,
-                     rate_limit_pause_seconds=150, sleep=None):
+                     rate_limit_pause_seconds=150, sleep=None,
+                     batch_progress=None):
         """Owner-approved TRANSFER: loop small batches of
         backup -> strict re-verify -> delete Google original, so
         Google space actually frees and new mail can arrive.
         Pauses between batches respect Gmail rate limits (longer
         backoff when a batch hit rateLimitExceeded/429). Capped
         batches per run bounds Render free-instance time/memory;
-        dedupe registries make the next /transfer continue safely."""
+        dedupe registries make the next /transfer continue safely.
+        batch_progress(batch_no, batch_counts, agg_snapshot) is called
+        after every batch (heartbeat + Telegram progress); a callback
+        failure never aborts the transfer."""
         sleep = sleep or time.sleep
+        logger.info("transfer start max_batches=%s", max_batches)
         agg = {"batches": 0, "gmail_new": 0, "gmail_verified": 0,
                "gmail_failed": 0, "drive_moved": 0, "drive_failed": 0,
                "skipped_large": 0, "gmail_deleted": 0, "gmail_trashed": 0,
@@ -502,6 +518,46 @@ class BackupService:
             if agg["first_delete_error"] is None:
                 agg["first_delete_error"] = deleted.get(
                     "first_delete_error")
+            batch_counts = {
+                "batch": batch,
+                "gmail_new": backup.get("new", 0),
+                "gmail_verified": backup.get("verified", 0),
+                "gmail_failed": backup.get("failed", 0),
+                "drive_moved": len(drive.get("moved") or []),
+                "drive_failed": len(drive.get("failed") or []),
+                "gmail_deleted": deleted.get("gmail_deleted", 0),
+                "gmail_trashed": deleted.get("gmail_trashed", 0),
+                "drive_deleted": deleted.get("drive_deleted", 0),
+                "kept_unverified": deleted.get("kept_unverified", 0),
+                "kept_no_gmail_id": deleted.get("kept_no_gmail_id", 0),
+                "delete_failed": deleted.get("delete_failed", 0),
+                "freed_bytes": deleted.get("freed_bytes", 0),
+                "pending_remaining": deleted.get(
+                    "pending_remaining", 0),
+                "cap_hit": agg["cap_hit"],
+            }
+            logger.info(
+                "transfer batch %s done copied=%s verified=%s "
+                "gmail_deleted=%s gmail_trashed=%s drive_deleted=%s "
+                "kept_unverified=%s failed=%s freed_bytes=%s "
+                "pending=%s cap_hit=%s",
+                batch, batch_counts["gmail_new"]
+                + batch_counts["drive_moved"],
+                batch_counts["gmail_verified"],
+                batch_counts["gmail_deleted"],
+                batch_counts["gmail_trashed"],
+                batch_counts["drive_deleted"],
+                batch_counts["kept_unverified"],
+                batch_counts["gmail_failed"]
+                + batch_counts["drive_failed"]
+                + batch_counts["delete_failed"],
+                batch_counts["freed_bytes"],
+                batch_counts["pending_remaining"], agg["cap_hit"])
+            if batch_progress is not None:
+                try:
+                    batch_progress(batch, batch_counts, dict(agg))
+                except Exception:
+                    traceback.print_exc()
             made_progress = (backup.get("new", 0)
                              or len(drive.get("moved") or [])
                              or deleted.get("gmail_deleted", 0)
@@ -515,6 +571,15 @@ class BackupService:
                     sleep(rate_limit_pause_seconds)
                 else:
                     sleep(pause_seconds)
+        logger.info(
+            "transfer complete batches=%s gmail_new=%s verified=%s "
+            "gmail_deleted=%s gmail_trashed=%s drive_deleted=%s "
+            "kept_unverified=%s failed=%s freed_bytes=%s cap_hit=%s",
+            agg["batches"], agg["gmail_new"], agg["gmail_verified"],
+            agg["gmail_deleted"], agg["gmail_trashed"],
+            agg["drive_deleted"], agg["kept_unverified"],
+            agg["gmail_failed"] + agg["drive_failed"]
+            + agg["delete_failed"], agg["freed_bytes"], agg["cap_hit"])
         return agg
 
     def cleanup_google_originals(self):
