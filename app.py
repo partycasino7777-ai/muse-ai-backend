@@ -88,7 +88,7 @@ def payload(path):
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
                 "payments": "disabled-sandbox-only", "order_storage": "postgres" if DATABASE_URL else "memory", "time_us_east": now,
-                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*", "/api/clouds/status", "/login/google/<1-5>", "/oauth/callback", "/login/dropbox/<1-3>", "/oauth/dropbox/callback"]}
+                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*", "/api/clouds/status", "/login/google/<1-5>", "/oauth/callback", "/login/dropbox/<1-3>", "/oauth/dropbox/callback", "/connect/terabox/<1-5>"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
                 "currency": ["USD", "Telegram Stars"], "mode": "sandbox"}
@@ -132,7 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/clouds/status", "/oauth/callback",
                     "/oauth/dropbox/callback", "/login/dropbox") or \
                 path.startswith("/login/google/") or \
-                path.startswith("/login/dropbox/"):
+                path.startswith("/login/dropbox/") or \
+                path.startswith("/connect/terabox/"):
             if cloud_backup_web is None:
                 self._send({"error": "cloud backup module unavailable"}, 503); return
             try:
@@ -182,6 +183,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": "invalid json"}, 400); return
             code, data = income_cloud.handle("POST", path, {}, req, dict(self.headers))
             self._send(data, code); return
+        if path.startswith("/connect/terabox/"):
+            # Owner pastes his TeraBox cookie here; it must never be
+            # logged or echoed. Body cap + isolated handler.
+            if cloud_backup_web is None:
+                self._send({"error": "cloud backup module unavailable"}, 503); return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except Exception:
+                length = 0
+            if length > 16384:
+                self._send({"error": "body too large"}, 413); return
+            try:
+                body = self.rfile.read(max(length, 0))
+                code, ctype, resp, headers = cloud_backup_web.handle_post(
+                    path, body,
+                    client_ip=(self.client_address[0]
+                               if self.client_address else None))
+                self._send_raw(code, ctype, resp, headers)
+            except Exception:
+                self._send({"error": "cloud backup error"}, 500)
+            return
         if path != "/api/orders":
             self._send({"error": "not found"}, 404); return
         try:

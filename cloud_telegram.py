@@ -176,6 +176,10 @@ def build_service(env=None, store=None):
         cbw.inject_dropbox_accounts(config, env)
     except Exception:
         pass  # Dropbox must never break Google/Blomp commands
+    try:  # TeraBox destinations connected via /connect/terabox (Neon)
+        cbw.inject_terabox_accounts(config, env)
+    except Exception:
+        pass  # TeraBox must never break Google/Blomp commands
     return BackupService(config)
 
 

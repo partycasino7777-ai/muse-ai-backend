@@ -10,6 +10,11 @@ only adds, inside the existing stdlib http.server app:
   GET /login/dropbox/<1-3>   302 to Dropbox consent (offline refresh token)
   GET /oauth/dropbox/callback code exchange; refresh token stored encrypted
                                (Neon table cloud_dropbox_tokens)
+  GET /connect/terabox/<1-5> owner-only paste page (admin code + cookie)
+  POST /connect/terabox/<1-5> cookie tested, then stored Fernet-encrypted
+                               (Neon table cloud_terabox_cookies); the
+                               cookie never goes through chat and is
+                               never logged or echoed
 
 Token persistence: Render's free filesystem is ephemeral (lost on spin-down
 and redeploy), so tokens.json would NOT survive. When DATABASE_URL is set,
@@ -44,6 +49,15 @@ OPTIONAL_ENV = ["DATABASE_URL", "OVERFLOW_ENABLED", "CLOUD_BACKUP_ENABLED",
 REQUIRED_DROPBOX_ENV = ["DROPBOX_APP_KEY", "DROPBOX_APP_SECRET",
                         "PUBLIC_BASE_URL", "TOKEN_ENCRYPTION_KEY"]
 DROPBOX_MAX_SLOTS = 3
+TERABOX_MAX_SLOTS = 5
+TERABOX_COOKIE_MIN_LEN = 30
+TERABOX_COOKIE_MAX_LEN = 8000
+TERABOX_POST_MAX_BYTES = 16384
+# Abuse guard for the paste endpoint: attempts per (IP, slot) window.
+TERABOX_RATE_LIMIT = 5
+TERABOX_RATE_WINDOW_SECONDS = 600
+_terabox_attempts = {}
+_terabox_attempts_lock = threading.Lock()
 DROPBOX_AUTH_URL = "https://www.dropbox.com/oauth2/authorize"
 DROPBOX_TOKEN_URL = "https://api.dropboxapi.com/oauth2/token"
 DROPBOX_ACCOUNT_URL = "https://api.dropboxapi.com/2/users/get_current_account"
@@ -201,6 +215,62 @@ def make_dropbox_store(env=None, sql=None):
                       key=key), "ephemeral-file"
 
 
+class NeonTeraBoxCookieStore(NeonTokenStore):
+    """TeraBox session cookies, Fernet-encrypted, separate Neon table.
+
+    The cookie is a session credential: it is only ever stored
+    encrypted, decrypted in-memory when building destinations, and
+    never logged or returned by status/page responses."""
+    TABLE = "cloud_terabox_cookies"
+
+    def save_cookie(self, slot, cookie):
+        slot = int(slot)
+        if not 1 <= slot <= TERABOX_MAX_SLOTS:
+            raise ValueError(f"slot must be 1-{TERABOX_MAX_SLOTS}")
+        from blomp_backup.google_login import encrypt_token
+        self._ensure()
+        data = {"cookie_enc": encrypt_token(cookie, self.key),
+                "updated_at": int(time.time())}
+        self.sql(f"INSERT INTO {self.TABLE} (slot,data) VALUES ($1,$2::jsonb) "
+                 "ON CONFLICT (slot) DO UPDATE SET data=$2::jsonb, "
+                 "updated_at=now()", [str(slot), json.dumps(data)])
+        return {"slot": slot}
+
+    def get_cookie(self, slot):
+        from blomp_backup.google_login import decrypt_token
+        rec = self._rows().get(str(int(slot)))
+        if not rec or not rec.get("cookie_enc"):
+            return ""
+        return decrypt_token(rec["cookie_enc"], self.key)
+
+    def list_accounts(self):
+        out = []
+        for slot in sorted(self._rows(), key=int):
+            if not 1 <= int(slot) <= TERABOX_MAX_SLOTS:
+                continue
+            try:
+                cookie = self.get_cookie(int(slot))
+            except Exception:
+                cookie = ""
+            if cookie:
+                out.append({"slot": int(slot), "cookie": cookie})
+        return out
+
+
+def make_terabox_store(env=None, sql=None):
+    """Neon store when DATABASE_URL is set (or sql injected for tests).
+
+    No file fallback: a session cookie must not sit in an ephemeral
+    plaintext-ish file. Returns (store_or_None, kind)."""
+    env = _env(env)
+    key = normalize_encryption_key(env.get("TOKEN_ENCRYPTION_KEY", ""))
+    if sql is not None or str(env.get("DATABASE_URL", "")).strip():
+        return NeonTeraBoxCookieStore(
+            str(env.get("DATABASE_URL", "")).strip(), key=key, sql=sql), \
+            "neon-postgres"
+    return None, "unavailable (DATABASE_URL not set)"
+
+
 def dropbox_redirect_uri(env):
     return str(env.get("PUBLIC_BASE_URL", "")).strip().rstrip("/") + \
         "/oauth/dropbox/callback"
@@ -336,6 +406,50 @@ def inject_dropbox_accounts(config, env=None, dropbox_store=None):
         return 0
 
 
+def inject_terabox_accounts(config, env=None, terabox_store=None):
+    """Add Neon-stored TeraBox cookies to config.terabox.
+
+    Env cookies (TERABOX<i>_COOKIE via load_config) win per slot;
+    stored cookies only fill empty slots. A stored cookie also turns
+    config.terabox_enabled on, so the owner does not need to set
+    TERABOX_ENABLED=1 in Render after using /connect/terabox.
+    Fully isolated: any failure leaves config unchanged.
+    Returns number of stored accounts added."""
+    env = _env(env)
+    try:
+        store = terabox_store or make_terabox_store(env)[0]
+        if store is None:
+            return 0
+        stored = [a for a in store.list_accounts()
+                  if a.get("cookie")
+                  and 1 <= int(a.get("slot", 0)) <= TERABOX_MAX_SLOTS]
+    except Exception:
+        return 0
+    if not stored:
+        return 0
+    try:
+        from blomp_backup.config import TeraBoxAccount
+        have = {int(a.index) for a in getattr(config, "terabox", []) or []
+                if str(getattr(a, "cookie", "")).strip()}
+        added = 0
+        for a in stored:
+            slot = int(a["slot"])
+            if slot in have:
+                continue
+            config.terabox.append(TeraBoxAccount(
+                slot, a["cookie"],
+                float(env.get(f"TERABOX{slot}_QUOTA_GB", "1024") or 1024),
+                email=str(env.get(f"TERABOX{slot}_EMAIL", "")).strip(),
+                folder=env.get(f"TERABOX{slot}_FOLDER", "/blomp-backup")
+                or "/blomp-backup"))
+            added += 1
+        config.terabox.sort(key=lambda a: int(a.index))
+        config.terabox_enabled = True
+        return added
+    except Exception:
+        return 0
+
+
 def make_store(env=None):
     """Neon store when DATABASE_URL is set, else ephemeral file fallback."""
     env = _env(env)
@@ -347,7 +461,7 @@ def make_store(env=None):
                       key=key), "ephemeral-file"
 
 
-def status(env=None, store=None, dropbox_store=None):
+def status(env=None, store=None, dropbox_store=None, terabox_store=None):
     """No-secrets status: env NAMES present/missing, never values."""
     env = _env(env)
     token_store_kind = ("neon-postgres"
@@ -398,12 +512,31 @@ def status(env=None, store=None, dropbox_store=None):
         "redirect_uri_path": "/oauth/dropbox/callback",
     }
     terabox_cookie_names = _present(
-        env, [f"TERABOX{i}_COOKIE" for i in range(1, 6)])
+        env, [f"TERABOX{i}_COOKIE" for i in range(1, TERABOX_MAX_SLOTS + 1)])
+    # Stored cookies: slots/count only, never values. Query Neon only
+    # when a store is injected or DATABASE_URL is configured.
+    terabox_stored_slots = []
+    if terabox_store is not None or str(
+            env.get("DATABASE_URL", "")).strip():
+        try:
+            tstore = terabox_store or make_terabox_store(env)[0]
+            if tstore is not None:
+                terabox_stored_slots = [
+                    s for s in tstore.connected_slots()
+                    if 1 <= s <= TERABOX_MAX_SLOTS]
+        except Exception:
+            terabox_stored_slots = []
+    terabox_env_enabled = str(env.get("TERABOX_ENABLED", "")).strip() == "1"
     terabox_status = {
-        "enabled": str(env.get("TERABOX_ENABLED", "")).strip() == "1",
+        "enabled": terabox_env_enabled or bool(terabox_stored_slots),
         "cookie_env_present": terabox_cookie_names,
-        "configured": (str(env.get("TERABOX_ENABLED", "")).strip() == "1"
-                       and bool(terabox_cookie_names)),
+        "stored_slots": terabox_stored_slots,
+        "stored_count": len(terabox_stored_slots),
+        "configured": ((terabox_env_enabled
+                        and bool(terabox_cookie_names))
+                       or bool(terabox_stored_slots)),
+        "connect_links": [f"/connect/terabox/{i}"
+                          for i in range(1, TERABOX_MAX_SLOTS + 1)],
         "experimental": True,
         "verified": False,
         "note": "Experimental/unverified; source deletion never relies "
@@ -441,19 +574,214 @@ def _json(code, data):
     return code, "application/json", json.dumps(data), {}
 
 
-def _html(code, body):
-    return code, "text/html; charset=utf-8", body, {}
+def _html(code, body, headers=None):
+    return code, "text/html; charset=utf-8", body, headers or {}
+
+
+_CONNECT_HEADERS = {"Cache-Control": "no-store",
+                    "X-Robots-Tag": "noindex, nofollow",
+                    "Referrer-Policy": "no-referrer"}
+
+
+def terabox_connect_page(slot, error=""):
+    """Simple Bengali owner-only paste page. No external assets."""
+    err = (f"<p style='color:#b00020'><b>{html.escape(error)}</b></p>"
+           if error else "")
+    return f"""<!DOCTYPE html>
+<html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>TeraBox connect — slot {slot}</title></head>
+<body style="font-family:sans-serif;max-width:520px;margin:24px auto;padding:0 16px;line-height:1.6">
+<h2>TeraBox connect করো (slot {slot})</h2>
+{err}
+<p>এখানে cookie paste করলে সেটা <b>সোজা তোমার নিজের server-এ
+encrypted (তালাবদ্ধ) হয়ে save হবে</b>। Chat-এ যাবে না, Muse দেখবে না।</p>
+<ol>
+<li>তোমার admin code দাও</li>
+<li>TeraBox-এর cookie-টা paste করো (<code>ndus=</code> দিয়ে শুরু অংশটা থাকতে হবে)</li>
+<li>Connect চাপো</li>
+</ol>
+<form method="post" action="/connect/terabox/{slot}" autocomplete="off">
+<p><label>Admin code<br>
+<input type="password" name="admin_code" autocomplete="off"
+ style="width:100%;padding:10px;font-size:16px"></label></p>
+<p><label>TeraBox cookie<br>
+<input type="password" name="cookie" autocomplete="off" spellcheck="false"
+ style="width:100%;padding:10px;font-size:16px"></label></p>
+<p><button type="submit" style="padding:12px 28px;font-size:17px">
+Connect করো</button></p>
+</form>
+<p>Cookie কাউকে পাঠিও না, chat-এও না। শুধু এই page-এই paste করো।</p>
+</body></html>"""
+
+
+def _terabox_rate_limited(client_ip, slot):
+    """True when this (IP, slot) used up its attempts in the window.
+    Records the attempt otherwise. In-memory only."""
+    key = (str(client_ip or "global"), int(slot))
+    now = time.time()
+    with _terabox_attempts_lock:
+        recent = [t for t in _terabox_attempts.get(key, [])
+                  if now - t < TERABOX_RATE_WINDOW_SECONDS]
+        if len(recent) >= TERABOX_RATE_LIMIT:
+            _terabox_attempts[key] = recent
+            return True
+        recent.append(now)
+        _terabox_attempts[key] = recent
+        return False
+
+
+def _reset_terabox_rate_limit():
+    with _terabox_attempts_lock:
+        _terabox_attempts.clear()
+
+
+def validate_terabox_cookie(cookie):
+    """Format check only; returns cleaned cookie or raises ValueError
+    with a plain Bengali message (never echoes the cookie)."""
+    cookie = str(cookie or "").strip()
+    if not cookie:
+        raise ValueError("Cookie দাওনি। TeraBox cookie-টা paste করো।")
+    if "\r" in cookie or "\n" in cookie or \
+            any(ord(c) < 32 for c in cookie):
+        raise ValueError("Cookie-টা ঠিকমতো paste হয়নি। "
+                         "এক লাইনে পুরোটা paste করো।")
+    if not TERABOX_COOKIE_MIN_LEN <= len(cookie) <= TERABOX_COOKIE_MAX_LEN:
+        raise ValueError("Cookie-টা হয় খুব ছোট, নয় খুব বড়। "
+                         "পুরো cookie-টা paste করেছো তো?")
+    ndus = ""
+    for part in cookie.split(";"):
+        part = part.strip()
+        if part.startswith("ndus="):
+            ndus = part[len("ndus="):].strip()
+            break
+    if len(ndus) < 10:
+        raise ValueError("Cookie-তে ndus= অংশটা পেলাম না। "
+                         "TeraBox login করা browser থেকে পুরো "
+                         "cookie-টা copy করে paste করো।")
+    return cookie
+
+
+def test_terabox_cookie(cookie, http=None):
+    """Strict live check via the quota endpoint; returns (used,total)
+    bytes. Raises on any doubt. Deliberately NOT TeraBoxStorage._usage
+    (its folder-sum fallback could pass an invalid session)."""
+    from blomp_backup.config import TeraBoxAccount
+    from blomp_backup.terabox_storage import TeraBoxStorage
+    if http is None:
+        import requests as http
+    storage = TeraBoxStorage(TeraBoxAccount(1, cookie), http=http)
+    data = storage._get_json("/api/quota", checkfree="1")
+    total = int(data.get("total", 0) or 0)
+    used = int(data.get("used", 0) or 0)
+    if total <= 0:
+        raise RuntimeError("TeraBox quota returned no total")
+    return used, total
+
+
+def handle_post(path, body=b"", env=None, terabox_store=None, http=None,
+                client_ip=None):
+    """POST /connect/terabox/<1-5>. Returns (code, ctype, body, headers).
+    Admin code + cookie are never logged or echoed."""
+    env = _env(env)
+    if not path.startswith("/connect/terabox/"):
+        return _json(404, {"error": "not found"})
+    tail = path.rsplit("/", 1)[-1]
+    if not tail.isdigit() or not 1 <= int(tail) <= TERABOX_MAX_SLOTS:
+        return _json(400, {"error": f"slot must be 1-{TERABOX_MAX_SLOTS}"})
+    slot = int(tail)
+    if isinstance(body, str):
+        body = body.encode()
+    if len(body or b"") > TERABOX_POST_MAX_BYTES:
+        return _html(413, terabox_connect_page(
+            slot, "পাঠানো তথ্য খুব বড়। আবার চেষ্টা করো।"),
+            _CONNECT_HEADERS)
+    if _terabox_rate_limited(client_ip, slot):
+        return _html(429, terabox_connect_page(
+            slot, "অনেকবার চেষ্টা হয়েছে। ১০ মিনিট পরে আবার চেষ্টা করো।"),
+            _CONNECT_HEADERS)
+    form = urllib.parse.parse_qs((body or b"").decode("utf-8", "replace"))
+    admin_code = (form.get("admin_code") or [""])[0]
+    cookie = (form.get("cookie") or [""])[0]
+    expected = str(env.get("INCOME_ADMIN_TOKEN", "")).strip()
+    if not expected:
+        return _html(503, terabox_connect_page(
+            slot, "Server-এ admin code বসানো নেই, তাই এখন connect "
+                  "করা যাবে না।"), _CONNECT_HEADERS)
+    if not hmac.compare_digest(str(admin_code).encode(),
+                               expected.encode()):
+        return _html(403, terabox_connect_page(
+            slot, "Admin code ভুল। ঠিক code দিয়ে আবার চেষ্টা করো।"),
+            _CONNECT_HEADERS)
+    if not str(env.get("TOKEN_ENCRYPTION_KEY", "")).strip():
+        return _html(503, terabox_connect_page(
+            slot, "Server-এ encryption key বসানো নেই, তাই এখন "
+                  "connect করা যাবে না।"), _CONNECT_HEADERS)
+    try:
+        import cryptography  # noqa: F401
+    except Exception:
+        # Never store a session cookie with the b64 fallback.
+        return _html(503, terabox_connect_page(
+            slot, "Server-এ encryption চালু নেই, তাই এখন connect "
+                  "করা যাবে না।"), _CONNECT_HEADERS)
+    store = terabox_store or make_terabox_store(env)[0]
+    if store is None:
+        return _html(503, terabox_connect_page(
+            slot, "Server-এ database বসানো নেই, তাই এখন connect "
+                  "করা যাবে না।"), _CONNECT_HEADERS)
+    try:
+        cookie = validate_terabox_cookie(cookie)
+    except ValueError as e:
+        return _html(400, terabox_connect_page(slot, str(e)),
+                     _CONNECT_HEADERS)
+    try:
+        used, total = test_terabox_cookie(cookie, http=http)
+    except Exception:
+        return _html(400, terabox_connect_page(
+            slot, "TeraBox cookie-টা কাজ করলো না — হয়তো login "
+                  "শেষ হয়ে গেছে। TeraBox-এ আবার login করে নতুন "
+                  "cookie paste করো। কিছুই save হয়নি।"),
+            _CONNECT_HEADERS)
+    try:
+        store.save_cookie(slot, cookie)
+    except Exception:
+        return _html(500, terabox_connect_page(
+            slot, "Save করতে সমস্যা হলো। একটু পরে আবার চেষ্টা করো।"),
+            _CONNECT_HEADERS)
+    # A stored cookie may now satisfy the scheduler gate.
+    threading.Thread(target=start_scheduler_if_configured,
+                     daemon=True).start()
+    gb = 1024 ** 3
+    return _html(200,
+                 "<h2>TeraBox connect হয়ে গেছে! ✅</h2>"
+                 f"<p>Slot {slot} — জায়গা: {used / gb:.1f} GB / "
+                 f"{total / gb:.0f} GB ব্যবহার হয়েছে।</p>"
+                 "<p>Cookie encrypted হয়ে server-এ save হয়েছে। "
+                 "Telegram-এ /clouds দিলে TeraBox destination "
+                 "দেখা যাবে।</p>"
+                 "<p><a href='/api/clouds/status'>Status দেখো</a></p>",
+                 _CONNECT_HEADERS)
 
 
 def handle_get(path, query=None, env=None, store=None, http=None,
-               dropbox_store=None):
+               dropbox_store=None, terabox_store=None):
     """Return (code, content_type, body, headers). Never raises for
     expected states (missing env, bad slot, Google error)."""
     env = _env(env)
     query = query or {}
     if path == "/api/clouds/status":
         return _json(200, status(env=env, store=store,
-                                 dropbox_store=dropbox_store))
+                                 dropbox_store=dropbox_store,
+                                 terabox_store=terabox_store))
+
+    if path.startswith("/connect/terabox/"):
+        tail = path.rsplit("/", 1)[-1]
+        if not tail.isdigit() or not 1 <= int(tail) <= TERABOX_MAX_SLOTS:
+            return _json(400,
+                         {"error": f"slot must be 1-{TERABOX_MAX_SLOTS}"})
+        return _html(200, terabox_connect_page(int(tail)),
+                     _CONNECT_HEADERS)
 
     if path.startswith("/login/google/"):
         tail = path.rsplit("/", 1)[-1]
@@ -605,6 +933,7 @@ def start_scheduler_if_configured(env=None, store=None):
                                   a["refresh_token"])
                     for a in connected]
             inject_dropbox_accounts(config, env)
+            inject_terabox_accounts(config, env)
             service = BackupService(config)
             # Telegram notifications for scheduled events (alerts,
             # overflow, daily report) via send-only adapter; it never
