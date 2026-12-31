@@ -1,0 +1,66 @@
+import sqlite3, time
+class State:
+    def __init__(self, path="state.db"):
+        self.db=sqlite3.connect(path)
+        self.db.execute("CREATE TABLE IF NOT EXISTS backups(message_id TEXT PRIMARY KEY, account TEXT, key TEXT, sha256 TEXT, size INTEGER, verified INTEGER, ts REAL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS runs(kind TEXT, ts REAL, detail TEXT)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS overflow_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, src_provider TEXT, src_account TEXT,
+            dst_provider TEXT, dst_account TEXT, key TEXT, size INTEGER, sha256 TEXT,
+            verified INTEGER, deleted_source INTEGER, detail TEXT)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS google_transfers(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, google_account TEXT, file_id TEXT,
+            name TEXT, dst_provider TEXT, dst_account TEXT, key TEXT, size INTEGER,
+            sha256 TEXT, verified INTEGER, cleaned INTEGER DEFAULT 0)""")
+        # location tracking for files moved between clouds
+        cols={r[1] for r in self.db.execute("PRAGMA table_info(backups)")}
+        if "location" not in cols:
+            self.db.execute("ALTER TABLE backups ADD COLUMN location TEXT DEFAULT 'blomp'")
+        self.db.commit()
+    def record(self, r):
+        if r.get("skipped"): return
+        self.db.execute("INSERT OR REPLACE INTO backups(message_id,account,key,sha256,size,verified,ts) VALUES(?,?,?,?,?,?,?)",
+            (r["message_id"],r["account"],r["key"],r["sha256"],r["size"],int(r["verified"]),time.time()))
+        self.db.commit()
+    def known_ids(self): return {row[0] for row in self.db.execute("SELECT message_id FROM backups")}
+    def verified_ids(self): return {row[0] for row in self.db.execute("SELECT message_id FROM backups WHERE verified=1")}
+    def log_run(self, kind, detail=""):
+        self.db.execute("INSERT INTO runs VALUES(?,?,?)",(kind,time.time(),detail)); self.db.commit()
+    def stats(self):
+        n,total,ver=self.db.execute("SELECT COUNT(*),COALESCE(SUM(size),0),COALESCE(SUM(verified),0) FROM backups").fetchone()
+        return {"emails":n,"bytes":total,"verified":ver}
+    def record_overflow(self, src, dst, key, size, sha256, verified, deleted_source, detail=""):
+        self.db.execute("""INSERT INTO overflow_log(ts,src_provider,src_account,dst_provider,
+            dst_account,key,size,sha256,verified,deleted_source,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (time.time(),getattr(src,"provider","?"),src.label,getattr(dst,"provider","?"),dst.label,
+             key,size,sha256,int(verified),int(deleted_source),detail))
+        # keep backups registry pointing at the file's current home
+        if verified and deleted_source:
+            self.db.execute("UPDATE backups SET account=?, location=? WHERE account=? AND key=?",
+                            (dst.label,getattr(dst,"provider","?"),src.label,key))
+        self.db.commit()
+    def overflow_history(self, limit=20):
+        rows=self.db.execute("""SELECT ts,src_provider,src_account,dst_provider,dst_account,key,
+            size,verified,deleted_source FROM overflow_log ORDER BY id DESC LIMIT ?""",(limit,))
+        return [dict(zip(["ts","src_provider","src_account","dst_provider","dst_account",
+                           "key","size","verified","deleted_source"],r)) for r in rows]
+    def record_google_transfer(self, google_label, file_id, name, dst, key, size, sha256, verified):
+        cur=self.db.execute("""INSERT INTO google_transfers(ts,google_account,file_id,name,
+            dst_provider,dst_account,key,size,sha256,verified) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (time.time(),google_label,file_id,name,getattr(dst,"provider","?"),dst.label,
+             key,size,sha256,int(verified)))
+        self.db.commit()
+        return cur.lastrowid
+    def google_transferred_ids(self, google_label=None):
+        if google_label:
+            return {r[0] for r in self.db.execute(
+                "SELECT file_id FROM google_transfers WHERE verified=1 AND google_account=?",(google_label,))}
+        return {r[0] for r in self.db.execute(
+            "SELECT file_id FROM google_transfers WHERE verified=1")}
+    def google_pending_cleanup(self):
+        rows=self.db.execute("""SELECT id,google_account,file_id,name FROM google_transfers
+            WHERE verified=1 AND cleaned=0""")
+        return [dict(zip(["id","google_account","file_id","name"],r)) for r in rows]
+    def mark_google_cleaned(self, transfer_id):
+        self.db.execute("UPDATE google_transfers SET cleaned=1 WHERE id=?",(transfer_id,))
+        self.db.commit()

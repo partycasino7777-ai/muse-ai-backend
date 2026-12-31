@@ -1,0 +1,137 @@
+import os
+from dataclasses import dataclass, field
+
+def load_env_file(path=".env"):
+    if os.path.exists(path):
+        for line in open(path, encoding="utf-8"):
+            line=line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k,v=line.split("=",1); os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+@dataclass
+class BlompAccount:
+    index:int; email:str; access_key:str; secret_key:str; quota_gb:float
+    @property
+    def bucket(self): return self.email.replace("@","-at-").replace("+","-plus-")
+    @property
+    def quota_bytes(self): return int(self.quota_gb*1024**3)
+    @property
+    def label(self): return self.email
+
+@dataclass
+class GmailAccount:
+    index:int; email:str; app_password:str
+
+@dataclass
+class GoogleAccount:
+    """Google = SOURCE (Gmail + Drive to empty out), never a destination."""
+    index:int; email:str; client_id:str; client_secret:str; refresh_token:str; quota_gb:float=15
+    @property
+    def quota_bytes(self): return int(self.quota_gb*1024**3)
+    @property
+    def label(self): return self.email or f"google{self.index}"
+
+@dataclass
+class DropboxAccount:
+    index:int; app_key:str; app_secret:str; refresh_token:str; quota_gb:float=2
+    email:str=""; folder:str="/blomp-backup"
+    @property
+    def quota_bytes(self): return int(self.quota_gb*1024**3)
+    @property
+    def label(self): return self.email or f"dropbox{self.index}"
+
+@dataclass
+class TeraBoxAccount:
+    index:int; cookie:str; quota_gb:float=1024
+    email:str=""; folder:str="/blomp-backup"
+    @property
+    def quota_bytes(self): return int(self.quota_gb*1024**3)
+    @property
+    def label(self): return self.email or f"terabox{self.index}"
+
+@dataclass
+class Config:
+    blomp:list; gmail:list; tg_token:str; tg_chat:str
+    google:list=field(default_factory=list)      # Drive sources
+    dropbox:list=field(default_factory=list)     # destinations
+    terabox:list=field(default_factory=list)     # destinations (experimental)
+    endpoint:str="https://storage.blomp.com"; region:str="us-east-1"
+    large_file_mb:float=25; alert_threshold_pct:float=85
+    overflow_threshold_pct:float=85; overflow_enabled:bool=False
+    terabox_enabled:bool=False
+    approve_cleanup:bool=False; backup_hour:int=3; report_hour:int=22
+    state_db:str="state.db"; confirm_token_file:str="cleanup-confirm.txt"
+    # multiple Google login (google_login.py): one OAuth client for all slots
+    google_client_id:str=""; google_client_secret:str=""
+    public_base_url:str=""; google_tokens_file:str="tokens.json"
+
+def load_config(env_file=".env"):
+    load_env_file(env_file)
+    blomp=[]
+    for i in range(1,6):
+        email=os.getenv(f"BLOMP{i}_EMAIL","").strip()
+        if email:
+            blomp.append(BlompAccount(i,email,os.getenv(f"BLOMP{i}_ACCESS_KEY",""),os.getenv(f"BLOMP{i}_SECRET_KEY",""),float(os.getenv(f"BLOMP{i}_QUOTA_GB","20") or 20)))
+    gmail=[]
+    for i in range(1,6):
+        email=os.getenv(f"GMAIL{i}_EMAIL","").strip()
+        if email:
+            gmail.append(GmailAccount(i,email,os.getenv(f"GMAIL{i}_APP_PASSWORD","")))
+    # Google accounts: login token store first (one login link per slot,
+    # see google_login.py), GOOGLE{i}_* env as fallback per slot.
+    shared_cid=os.getenv("GOOGLE_CLIENT_ID","").strip()
+    shared_secret=os.getenv("GOOGLE_CLIENT_SECRET","")
+    tokens_file=os.getenv("GOOGLE_TOKENS_FILE","tokens.json")
+    stored={}
+    if os.path.exists(tokens_file):
+        try:
+            from .google_login import TokenStore
+            stored={a["slot"]:a for a in TokenStore(tokens_file).list_accounts()
+                    if a.get("refresh_token")}
+        except Exception:
+            stored={}
+    google=[]
+    for i in range(1,6):
+        if i in stored:
+            google.append(GoogleAccount(i,stored[i].get("email",""),
+                shared_cid or os.getenv(f"GOOGLE{i}_CLIENT_ID","").strip(),
+                shared_secret or os.getenv(f"GOOGLE{i}_CLIENT_SECRET",""),
+                stored[i]["refresh_token"],
+                float(os.getenv(f"GOOGLE{i}_QUOTA_GB","15") or 15)))
+            continue
+        cid=os.getenv(f"GOOGLE{i}_CLIENT_ID","").strip() or shared_cid
+        if os.getenv(f"GOOGLE{i}_REFRESH_TOKEN","").strip():
+            google.append(GoogleAccount(i,os.getenv(f"GOOGLE{i}_EMAIL","").strip(),cid,
+                os.getenv(f"GOOGLE{i}_CLIENT_SECRET","") or shared_secret,
+                os.getenv(f"GOOGLE{i}_REFRESH_TOKEN",""),
+                float(os.getenv(f"GOOGLE{i}_QUOTA_GB","15") or 15)))
+    dropbox=[]
+    for i in range(1,6):
+        if os.getenv(f"DROPBOX{i}_REFRESH_TOKEN","").strip() or os.getenv(f"DROPBOX{i}_APP_KEY","").strip():
+            dropbox.append(DropboxAccount(i,os.getenv(f"DROPBOX{i}_APP_KEY",""),
+                os.getenv(f"DROPBOX{i}_APP_SECRET",""),os.getenv(f"DROPBOX{i}_REFRESH_TOKEN",""),
+                float(os.getenv(f"DROPBOX{i}_QUOTA_GB","2") or 2),
+                email=os.getenv(f"DROPBOX{i}_EMAIL","").strip(),
+                folder=os.getenv(f"DROPBOX{i}_FOLDER","/blomp-backup") or "/blomp-backup"))
+    terabox=[]
+    for i in range(1,6):
+        if os.getenv(f"TERABOX{i}_COOKIE","").strip():
+            terabox.append(TeraBoxAccount(i,os.getenv(f"TERABOX{i}_COOKIE",""),
+                float(os.getenv(f"TERABOX{i}_QUOTA_GB","1024") or 1024),
+                email=os.getenv(f"TERABOX{i}_EMAIL","").strip(),
+                folder=os.getenv(f"TERABOX{i}_FOLDER","/blomp-backup") or "/blomp-backup"))
+    return Config(blomp=blomp,gmail=gmail,google=google,dropbox=dropbox,terabox=terabox,
+        tg_token=os.getenv("TG_TOKEN",""),tg_chat=os.getenv("TG_CHAT",""),
+        endpoint=os.getenv("BLOMP_ENDPOINT","https://storage.blomp.com"),
+        large_file_mb=float(os.getenv("LARGE_FILE_MB","25")),
+        alert_threshold_pct=float(os.getenv("ALERT_THRESHOLD_PCT","85")),
+        overflow_threshold_pct=float(os.getenv("OVERFLOW_THRESHOLD_PCT","85")),
+        overflow_enabled=os.getenv("OVERFLOW_ENABLED","0")=="1",
+        terabox_enabled=os.getenv("TERABOX_ENABLED","0")=="1",
+        approve_cleanup=os.getenv("APPROVE_CLEANUP","0")=="1",
+        backup_hour=int(os.getenv("BACKUP_HOUR","3")),report_hour=int(os.getenv("REPORT_HOUR","22")),
+        state_db=os.getenv("STATE_DB","state.db"),
+        confirm_token_file=os.getenv("CLEANUP_CONFIRM_FILE","cleanup-confirm.txt"),
+        google_client_id=shared_cid, google_client_secret=shared_secret,
+        public_base_url=os.getenv("PUBLIC_BASE_URL","").rstrip("/"),
+        google_tokens_file=tokens_file)
