@@ -17,6 +17,10 @@ try:
     import telegram_webhook
 except Exception:  # webhook must never break shop/orders
     telegram_webhook = None
+try:
+    import cloud_backup_web
+except Exception:  # cloud backup must never break shop/orders/income
+    cloud_backup_web = None
 
 PRODUCTS = [
     {"id": "fb-page-setup", "name": "Facebook Page Setup + Optimization", "desc": "Professional page setup, cover, about, CTA button, basic SEO.", "price_usd": 15, "price_stars": 750, "type": "service"},
@@ -84,7 +88,7 @@ def payload(path):
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
                 "payments": "disabled-sandbox-only", "order_storage": "postgres" if DATABASE_URL else "memory", "time_us_east": now,
-                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*"]}
+                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*", "/api/clouds/status", "/login/google/<1-5>", "/oauth/callback"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
                 "currency": ["USD", "Telegram Stars"], "mode": "sandbox"}
@@ -101,6 +105,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def _send_raw(self, code, content_type, body, headers=None):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
     def do_OPTIONS(self):
         self._send({"ok": True})
     def do_GET(self):
@@ -116,6 +129,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": "webhook module unavailable"}, 503); return
             code, data = telegram_webhook.handle_admin("GET", path, dict(self.headers))
             self._send(data, code); return
+        if path in ("/api/clouds/status", "/oauth/callback") or \
+                path.startswith("/login/google/"):
+            if cloud_backup_web is None:
+                self._send({"error": "cloud backup module unavailable"}, 503); return
+            try:
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query)
+                code, ctype, body, headers = cloud_backup_web.handle_get(
+                    path, query)
+                self._send_raw(code, ctype, body, headers)
+            except Exception:
+                self._send({"error": "cloud backup error"}, 500)
+            return
         if path.startswith("/api/orders/"):
             oid = path.rsplit("/", 1)[-1]
             try:
@@ -201,5 +227,14 @@ if __name__ == "__main__":
             except Exception as e:
                 print("auto webhook error:", e, flush=True)
         threading.Thread(target=_auto_webhook, daemon=True).start()
+    if cloud_backup_web is not None:
+        def _cloud_scheduler():
+            try:
+                print(cloud_backup_web.start_scheduler_if_configured(),
+                      flush=True)
+            except Exception as e:
+                print("cloud backup scheduler error:", type(e).__name__,
+                      flush=True)
+        threading.Thread(target=_cloud_scheduler, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
