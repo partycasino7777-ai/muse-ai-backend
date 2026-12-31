@@ -165,6 +165,9 @@ class BackupService:
         by_label={g.label:g for g in self.google_sources}
         deleted=0
         for p in pending:
+            # Never delete a Google original when its only verified
+            # copy is on experimental TeraBox.
+            if p.get("dst_provider")=="terabox": continue
             g=by_label.get(p["google_account"])
             if g is None: continue
             g.delete(p["file_id"]); self.state.mark_google_cleaned(p["id"]); deleted+=1
@@ -219,6 +222,20 @@ class BackupService:
                                                False,False,"verify failed; source kept")
                     lines.append(f"  ❌ Verify failed for {obj['key']} -> {dst.label}; source kept")
                     break
+                if getattr(dst,"experimental",False):
+                    # TeraBox is experimental/unverified: keep the source
+                    # copy too; deletion never relies on TeraBox alone.
+                    self.state.record_overflow(src,dst,obj["key"],obj["size"],
+                                               digest,True,False,
+                                               "experimental dst; source kept")
+                    moved_keys.add((dst.label,obj["key"]))
+                    moved.append({"key":obj["key"],"size":obj["size"],"from":src.label,
+                                  "to":dst.label,"to_provider":dst.provider,
+                                  "verified":True,"source_kept":True})
+                    lines.append(f"  🧪 Copied {obj['key']} ({human(obj['size'])}) "
+                                 f"[{src.provider}] {src.label} -> [{dst.provider}] {dst.label} "
+                                 f"✅ verified (experimental — source kept)")
+                    break  # source still over threshold; avoid loop/copying all
                 src.delete(obj["key"])
                 self.state.record_overflow(src,dst,obj["key"],obj["size"],digest,True,True)
                 moved_keys.add((dst.label,obj["key"]))
@@ -260,10 +277,16 @@ class BackupService:
         if not objs or dst is None: return None
         biggest=max(objs,key=lambda o:o["size"])
         result=self.transfer_between(src.label,dst.label,biggest["key"])
-        if result["verified"]:
+        if result["verified"] and not getattr(dst,"experimental",False):
             src.delete(biggest["key"])
             self.state.record_overflow(src,dst,biggest["key"],biggest["size"],
                                        result["sha256"],True,True,"rebalance")
+        elif result["verified"]:
+            # experimental destination: source kept, never TeraBox-only
+            self.state.record_overflow(src,dst,biggest["key"],biggest["size"],
+                                       result["sha256"],True,False,
+                                       "rebalance experimental dst; source kept")
+            result["source_kept"]=True
         return result
     def daily_report(self):
         st=self.state.stats(); alerts=self.storage_alerts()

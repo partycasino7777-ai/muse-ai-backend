@@ -63,6 +63,9 @@ class Config:
     state_db:str="state.db"; confirm_token_file:str="cleanup-confirm.txt"
     # multiple Google login (google_login.py): one OAuth client for all slots
     google_client_id:str=""; google_client_secret:str=""
+    # one Dropbox app for all connect slots (DROPBOX_APP_KEY/SECRET);
+    # refresh tokens come from /login/dropbox OAuth (Neon) or env fallback
+    dropbox_app_key:str=""; dropbox_app_secret:str=""
     public_base_url:str=""; google_tokens_file:str="tokens.json"
 
 def load_config(env_file=".env"):
@@ -106,10 +109,15 @@ def load_config(env_file=".env"):
                 os.getenv(f"GOOGLE{i}_REFRESH_TOKEN",""),
                 float(os.getenv(f"GOOGLE{i}_QUOTA_GB","15") or 15)))
     dropbox=[]
+    shared_dbx_key=os.getenv("DROPBOX_APP_KEY","").strip()
+    shared_dbx_secret=os.getenv("DROPBOX_APP_SECRET","")
     for i in range(1,6):
-        if os.getenv(f"DROPBOX{i}_REFRESH_TOKEN","").strip() or os.getenv(f"DROPBOX{i}_APP_KEY","").strip():
-            dropbox.append(DropboxAccount(i,os.getenv(f"DROPBOX{i}_APP_KEY",""),
-                os.getenv(f"DROPBOX{i}_APP_SECRET",""),os.getenv(f"DROPBOX{i}_REFRESH_TOKEN",""),
+        # env account only when a refresh token is actually present;
+        # app key alone must not create a broken destination (OAuth-
+        # connected accounts are injected from the Neon token store)
+        if os.getenv(f"DROPBOX{i}_REFRESH_TOKEN","").strip():
+            dropbox.append(DropboxAccount(i,os.getenv(f"DROPBOX{i}_APP_KEY","").strip() or shared_dbx_key,
+                os.getenv(f"DROPBOX{i}_APP_SECRET","") or shared_dbx_secret,os.getenv(f"DROPBOX{i}_REFRESH_TOKEN",""),
                 float(os.getenv(f"DROPBOX{i}_QUOTA_GB","2") or 2),
                 email=os.getenv(f"DROPBOX{i}_EMAIL","").strip(),
                 folder=os.getenv(f"DROPBOX{i}_FOLDER","/blomp-backup") or "/blomp-backup"))
@@ -133,5 +141,6 @@ def load_config(env_file=".env"):
         state_db=os.getenv("STATE_DB","state.db"),
         confirm_token_file=os.getenv("CLEANUP_CONFIRM_FILE","cleanup-confirm.txt"),
         google_client_id=shared_cid, google_client_secret=shared_secret,
+        dropbox_app_key=shared_dbx_key, dropbox_app_secret=shared_dbx_secret,
         public_base_url=os.getenv("PUBLIC_BASE_URL","").rstrip("/"),
         google_tokens_file=tokens_file)

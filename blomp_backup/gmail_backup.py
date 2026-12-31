@@ -114,7 +114,8 @@ class GmailBackup:
                     "account":atarget.label,
                     "verified":atarget.verify(akey, sha256_bytes(att["data"]))})
             results.append({"message_id":mid,"key":key,"size":len(raw),"sha256":digest,
-                "account":target.label,"verified":verified,"attachments":att_results,
+                "account":target.label,"provider":getattr(target,"provider","blomp"),
+                "verified":verified,"attachments":att_results,
                 "subject":meta["subject"]})
         return results
     def restore(self, storage, key):

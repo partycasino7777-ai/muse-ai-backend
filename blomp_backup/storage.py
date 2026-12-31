@@ -63,6 +63,10 @@ def pick_account(storages, needed_bytes=0, threshold_pct=None):
     if threshold_pct is not None:
         under=[s for s in candidates if s.usage_pct()<threshold_pct]
         if under: candidates=under
+    # Experimental destinations (TeraBox) are last resort within the
+    # pool: a verified Blomp/Dropbox copy is preferred for new files.
+    solid=[s for s in candidates if not getattr(s,"experimental",False)]
+    if solid: candidates=solid
     return max(candidates, key=lambda s: s.free_bytes())
 
 def transfer(src, dst, key, dst_key=None, verify=True):

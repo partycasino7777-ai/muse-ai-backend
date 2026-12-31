@@ -20,11 +20,17 @@ class State:
         self.db.commit()
     def record(self, r):
         if r.get("skipped"): return
-        self.db.execute("INSERT OR REPLACE INTO backups(message_id,account,key,sha256,size,verified,ts) VALUES(?,?,?,?,?,?,?)",
-            (r["message_id"],r["account"],r["key"],r["sha256"],r["size"],int(r["verified"]),time.time()))
+        self.db.execute("INSERT OR REPLACE INTO backups(message_id,account,key,sha256,size,verified,ts,location) VALUES(?,?,?,?,?,?,?,?)",
+            (r["message_id"],r["account"],r["key"],r["sha256"],r["size"],int(r["verified"]),time.time(),
+             r.get("provider") or "blomp"))
         self.db.commit()
     def known_ids(self): return {row[0] for row in self.db.execute("SELECT message_id FROM backups")}
-    def verified_ids(self): return {row[0] for row in self.db.execute("SELECT message_id FROM backups WHERE verified=1")}
+    def verified_ids(self):
+        # Gmail cleanup gate: a backup whose only copy sits on
+        # experimental TeraBox never counts as verified for deletion.
+        return {row[0] for row in self.db.execute(
+            "SELECT message_id FROM backups WHERE verified=1 "
+            "AND COALESCE(location,'blomp')!='terabox'")}
     def log_run(self, kind, detail=""):
         self.db.execute("INSERT INTO runs VALUES(?,?,?)",(kind,time.time(),detail)); self.db.commit()
     def stats(self):
@@ -59,9 +65,10 @@ class State:
         return {r[0] for r in self.db.execute(
             "SELECT file_id FROM google_transfers WHERE verified=1")}
     def google_pending_cleanup(self):
-        rows=self.db.execute("""SELECT id,google_account,file_id,name FROM google_transfers
-            WHERE verified=1 AND cleaned=0""")
-        return [dict(zip(["id","google_account","file_id","name"],r)) for r in rows]
+        rows=self.db.execute("""SELECT id,google_account,file_id,name,dst_provider
+            FROM google_transfers WHERE verified=1 AND cleaned=0""")
+        return [dict(zip(["id","google_account","file_id","name","dst_provider"],r))
+                for r in rows]
     def mark_google_cleaned(self, transfer_id):
         self.db.execute("UPDATE google_transfers SET cleaned=1 WHERE id=?",(transfer_id,))
         self.db.commit()
