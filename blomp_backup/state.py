@@ -1,7 +1,8 @@
-import sqlite3, time
+import sqlite3, threading, time
 class State:
     def __init__(self, path="state.db"):
-        self.db=sqlite3.connect(path)
+        self.lock=threading.RLock()
+        self.db=sqlite3.connect(path, check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS backups(message_id TEXT PRIMARY KEY, account TEXT, key TEXT, sha256 TEXT, size INTEGER, verified INTEGER, ts REAL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS runs(kind TEXT, ts REAL, detail TEXT)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS overflow_log(
