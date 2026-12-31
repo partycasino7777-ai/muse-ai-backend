@@ -11,7 +11,7 @@ source file based on an unverified TeraBox upload.
 
 Same interface as BlompStorage / DropboxStorage.
 """
-import hashlib, json, re, time
+import hashlib, json, re, time, urllib.parse
 try:
     import requests
 except ImportError:
@@ -21,6 +21,70 @@ from .storage import sha256_bytes
 
 BASE = "https://www.terabox.com"
 APP_ID = "250528"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+
+
+class TeraBoxError(RuntimeError):
+    """Session/API failure with a secret-free diagnostic code.
+
+    ``diag`` looks like ``[step: quota/list, errno: -6]`` or
+    ``[step: jstoken, http: 403]`` so a screenshot of the error page
+    is enough to diagnose, without ever echoing the cookie.
+    """
+
+    def __init__(self, message, step="api", errno=None, http_status=None):
+        self.step = step
+        self.errno = errno
+        self.http_status = http_status
+        if errno is not None:
+            detail = f"errno: {errno}"
+        elif http_status is not None:
+            detail = f"http: {http_status}"
+        else:
+            detail = "no-jsToken"
+        self.diag = f"[step: {step}, {detail}]"
+        super().__init__(f"{message} {self.diag}")
+
+
+def parse_cookie_header(cookie):
+    """Ordered {name: value} from a Cookie header string (best effort)."""
+    out = {}
+    for part in str(cookie or "").split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name, value = name.strip(), value.strip().strip("\"'")
+        if name and name not in out:
+            out[name] = value
+    return out
+
+
+def extract_js_token(*texts):
+    """Find a jsToken in page text / a redirect URL, or return ''.
+
+    TeraBox has shipped several shapes over time: fn%28%22<hex>%22%29,
+    fn("<hex>"), "jsToken":"...", jsToken=... and fully URL-encoded
+    JSON. Search the raw text and its URL-decoded form.
+    """
+    patterns = (
+        r'fn%28%22([A-Za-z0-9_-]{8,})%22%29',
+        r'fn\(\s*"([A-Za-z0-9_-]{8,})"\s*\)',
+        r'"jsToken"\s*:\s*"([^"]{8,})"',
+        r"'jsToken'\s*:\s*'([^']{8,})'",
+        r'jsToken\s*[:=]\s*["\']?([A-Za-z0-9%_-]{8,})',
+    )
+    for text in texts:
+        if not text:
+            continue
+        for candidate in (str(text), urllib.parse.unquote(str(text))):
+            for pattern in patterns:
+                m = re.search(pattern, candidate)
+                if m and m.group(1) not in ("null", "undefined"):
+                    return urllib.parse.unquote(m.group(1))
+    return ""
 
 
 class TeraBoxStorage:
@@ -40,38 +104,111 @@ class TeraBoxStorage:
     # -- session ----------------------------------------------------------
     def _headers(self):
         return {"Cookie": self.account.cookie,
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
                 "Referer": f"{BASE}/main"}
 
-    def _token(self):
+    def _cookie_token(self):
+        """jstoken/jstoken2 cookie from the stored header, if present."""
+        cookies = parse_cookie_header(self.account.cookie)
+        for name in ("jstoken", "jstoken2", "jsToken"):
+            value = cookies.get(name, "")
+            if len(value) >= 8:
+                return urllib.parse.unquote(value)
+        return ""
+
+    def _scrape_token(self):
+        """Fresh jsToken from /main (cached on success), or ''."""
         if self._js_token:
             return self._js_token
-        r = self.http.get(f"{BASE}/main?category=all", headers=self._headers(), timeout=30)
+        r = self.http.get(f"{BASE}/main?category=all",
+                          headers=self._headers(), timeout=30)
         if r.status_code != 200:
-            raise RuntimeError(f"TeraBox session failed ({r.status_code}) — cookie expired?")
-        m = (re.search(r'fn%28%22([A-F0-9]+)%22%29', r.text)
-             or re.search(r'"jsToken"\s*:\s*"([^"]+)"', r.text)
-             or re.search(r'jsToken=([A-Za-z0-9%_-]+)', r.text))
-        if not m:
-            raise RuntimeError("TeraBox jsToken not found — cookie expired or API changed (experimental)")
-        self._js_token = m.group(1)
-        return self._js_token
+            raise TeraBoxError("TeraBox session page failed",
+                               step="jstoken", http_status=r.status_code)
+        token = extract_js_token(getattr(r, "text", ""),
+                                 getattr(r, "url", ""))
+        if token:
+            self._js_token = token
+        return token
+
+    def _token_candidates(self):
+        """[scraped, cookie, None] deduped; scrape failure is not fatal
+        when a cookie token (or a tokenless call) might still work.
+        Returns (candidates, scrape_error_or_None)."""
+        candidates, scrape_error = [], None
+        try:
+            scraped = self._scrape_token()
+            if scraped:
+                candidates.append(scraped)
+        except Exception as e:  # network/http — try the other routes
+            scrape_error = e
+        cookie_token = self._cookie_token()
+        if cookie_token and cookie_token not in candidates:
+            candidates.append(cookie_token)
+        candidates.append(None)  # last resort: no jsToken param at all
+        return candidates, scrape_error
+
+    def _token(self):
+        candidates, scrape_error = self._token_candidates()
+        for candidate in candidates:
+            if candidate:
+                return candidate
+        if isinstance(scrape_error, TeraBoxError):
+            raise scrape_error
+        raise TeraBoxError(
+            "TeraBox jsToken not found — cookie expired or API changed",
+            step="jstoken")
 
     def _params(self, **kw):
         p = {"app_id": APP_ID, "web": "1", "channel": "dubox",
-             "clienttype": "0", "jsToken": self._token()}
+             "clienttype": "0"}
+        if "jsToken" not in kw:
+            p["jsToken"] = self._token()
         p.update(kw)
         return p
 
     def _get_json(self, path, **params):
-        r = self.http.get(f"{BASE}{path}", headers=self._headers(),
-                          params=self._params(**params), timeout=60)
-        if r.status_code != 200:
-            raise RuntimeError(f"TeraBox {path} failed ({r.status_code})")
-        data = r.json()
-        if data.get("errno", 0) not in (0, None):
-            raise RuntimeError(f"TeraBox {path} errno={data.get('errno')}: {str(data)[:200]}")
-        return data
+        """GET JSON, trying each jsToken candidate until errno == 0.
+
+        Strict: any HTTP failure, unparseable body or errno != 0 on
+        every candidate raises TeraBoxError with a diagnostic code.
+        The response body is never included in the error."""
+        step = path.rstrip("/").rsplit("/", 1)[-1] or "api"
+        if "jsToken" in params:
+            candidates, scrape_error = [params.pop("jsToken")], None
+        else:
+            candidates, scrape_error = self._token_candidates()
+        last_errno = last_http = None
+        for token in candidates:
+            p = {"app_id": APP_ID, "web": "1", "channel": "dubox",
+                 "clienttype": "0"}
+            if token:
+                p["jsToken"] = token
+            p.update(params)
+            r = self.http.get(f"{BASE}{path}", headers=self._headers(),
+                              params=p, timeout=60)
+            if r.status_code != 200:
+                last_http = r.status_code
+                continue
+            try:
+                data = r.json()
+            except Exception:
+                last_http = r.status_code
+                continue
+            errno = data.get("errno", 0)
+            if errno in (0, None):
+                return data
+            try:
+                last_errno = int(errno)
+            except (TypeError, ValueError):
+                last_errno = -1
+        if last_errno is None and last_http is None and \
+                isinstance(scrape_error, TeraBoxError):
+            raise scrape_error
+        raise TeraBoxError(f"TeraBox {path} failed", step=step,
+                           errno=last_errno, http_status=last_http)
 
     def _path(self, key):
         return f"{self.folder}/{key.lstrip('/')}"
@@ -115,8 +252,8 @@ class TeraBoxStorage:
         try:
             data = self._get_json("/api/list", dir=self.folder, order="time",
                                   desc="1", num="1000", page="1")
-        except RuntimeError as e:
-            if "errno=-9" in str(e) or "not" in str(e).lower():
+        except TeraBoxError as e:
+            if e.errno == -9:  # backup folder does not exist yet
                 return []
             raise
         for e in data.get("list", []):
@@ -168,7 +305,8 @@ class TeraBoxStorage:
                   "uploadid": upload_id, "block_list": json.dumps([block_md5])},
             timeout=60)
         if create.status_code != 200 or create.json().get("errno", 0) not in (0, None):
-            raise RuntimeError(f"TeraBox create failed ({create.status_code}): {create.text[:200]}")
+            raise TeraBoxError("TeraBox create failed", step="create",
+                               http_status=create.status_code)
         self._usage_cache = None
         return digest
 
