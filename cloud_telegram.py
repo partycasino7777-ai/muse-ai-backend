@@ -34,7 +34,7 @@ never included in any message (status shows env NAMES only). Originals
 are still deleted only behind the owner-approval gate in
 blomp_backup.service (APPROVE_CLEANUP=0 default untouched).
 """
-import hashlib, json, os, threading, time
+import hashlib, json, os, threading, time, traceback
 import urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -527,6 +527,18 @@ def start_mail_watcher_if_configured(env=None, store=None, http=None,
 # --------------------------------------------------------------------------
 # Cloud event notifications (backup / overflow results)
 # --------------------------------------------------------------------------
+def _short_error(exc):
+    """Sanitized 'Type: message' (emails/tokens/cookies/URL queries
+    redacted, ~200 chars) -- safe for Telegram. Full traceback goes
+    to stdout/logs via traceback.print_exc() at the call site."""
+    try:
+        from blomp_backup.storage import short_error
+        return short_error(exc)
+    except Exception:
+        return type(exc).__name__ if isinstance(exc, BaseException) \
+            else "error"
+
+
 def backup_result_text(backup=None, drive=None):
     lines = ["✅ Backup sesh"]
     if backup is not None:
@@ -534,12 +546,25 @@ def backup_result_text(backup=None, drive=None):
                      f"{backup.get('skipped', 0)} skipped, "
                      f"{backup.get('verified', 0)} verified, "
                      f"{backup.get('large_attachments', 0)} boro attachment")
+        if backup.get("failed"):
+            lines.append(f"⚠️ Gmail: {backup['failed']} item/account "
+                         f"failed — porer backup-e abar try hobe, "
+                         f"original rakha ache.")
+            if backup.get("first_error"):
+                lines.append("Prothom error: "
+                             + _short_error(str(backup["first_error"])))
+        if backup.get("attachments_failed"):
+            lines.append(f"⚠️ {backup['attachments_failed']} attachment "
+                         f"save hoyni — mail-er .eml verified ache.")
     if drive is not None:
         moved = drive.get("moved") or []
         total = sum(m.get("size", 0) for m in moved)
         lines.append(f"Drive: {len(moved)} file transfer+verified "
                      f"({_human(total)}), {drive.get('skipped', 0)} skipped, "
                      f"{len(drive.get('failed') or [])} failed")
+        if drive.get("failed"):
+            lines.append("Prothom Drive error: " + _short_error(
+                str((drive["failed"][0] or {}).get("reason", ""))))
         lines.append("Google original rakha ache — delete hobe shudhu "
                      "tomar approval-r pore.")
     return "\n".join(lines)
@@ -653,17 +678,19 @@ def _run_backup_job(env, store, send, service_factory):
         try:
             drive = service.transfer_google_drive()
         except Exception as e:
-            notify_owner(f"⚠️ Drive transfer-e somossa: {type(e).__name__}\n"
+            traceback.print_exc()  # full detail -> Render logs only
+            notify_owner(f"⚠️ Drive transfer-e somossa: {_short_error(e)}\n"
                          "Gmail backup hoyeche, Google original rakha ache.",
                          env=env, send=send)
         notify_owner(backup_result_text(backup, drive), env=env, send=send)
         maybe_notify_storage_alerts(env=env, service=service, send=send)
         return backup_result_text(backup, drive)
     except Exception as e:
-        notify_owner(f"❌ Backup failed: {type(e).__name__}\n"
-                     "Kichu delete hoy ni. /clouds diye status dekho.",
-                     env=env, send=send)
-        return f"❌ Backup failed: {type(e).__name__}"
+        traceback.print_exc()  # full detail -> Render logs only
+        text = (f"❌ Backup failed: {_short_error(e)}\n"
+                "Kichu delete hoy ni. /clouds diye status dekho.")
+        notify_owner(text, env=env, send=send)
+        return text
     finally:
         with _backup_lock:
             _backup_running = False
@@ -696,9 +723,10 @@ def _run_overflow_job(env, send, service_factory):
         notify_owner(text, env=env, send=send)
         return text
     except Exception as e:
-        notify_owner(f"❌ Overflow check failed: {type(e).__name__}",
-                     env=env, send=send)
-        return f"❌ Overflow check failed: {type(e).__name__}"
+        traceback.print_exc()  # full detail -> Render logs only
+        text = f"❌ Overflow check failed: {_short_error(e)}"
+        notify_owner(text, env=env, send=send)
+        return text
 
 
 def handle_cloud_command(cmd, arg="", env=None, store=None, http=None,
