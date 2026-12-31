@@ -429,7 +429,7 @@ def status(env=None, store=None, dropbox_store=None):
         "token_encryption": encryption,
         "connected_google_slots": connected if connected_known else "unknown",
         "scheduler_started": _scheduler_started,
-        "login_links": [f"/login/google/{i}" for i in range(1, 6)],
+        "login_links": [f"/login/google/{i}" for i in range(1, 21)],
         "dropbox": dropbox_status,
         "terabox": terabox_status,
         "note": "Values are never shown. Originals deleted only after "
@@ -457,8 +457,8 @@ def handle_get(path, query=None, env=None, store=None, http=None,
 
     if path.startswith("/login/google/"):
         tail = path.rsplit("/", 1)[-1]
-        if not tail.isdigit() or not 1 <= int(tail) <= 5:
-            return _json(400, {"error": "slot must be 1-5"})
+        if not tail.isdigit() or not 1 <= int(tail) <= 20:
+            return _json(400, {"error": "slot must be 1-20"})
         missing = _missing(env, REQUIRED_LOGIN_ENV)
         if missing:
             return _json(503, {"error": "cloud backup not configured yet",
@@ -515,8 +515,8 @@ def handle_get(path, query=None, env=None, store=None, http=None,
                      f"<p>Slot {result['slot']}: "
                      f"<b>{html.escape(result['email'])}</b></p>"
                      f"<p>Porer account-er jonno porer slot-e login koro: "
-                     f"<a href='/login/google/{min(result['slot'] + 1, 5)}'>"
-                     f"/login/google/{min(result['slot'] + 1, 5)}</a></p>"
+                     f"<a href='/login/google/{min(result['slot'] + 1, 20)}'>"
+                     f"/login/google/{min(result['slot'] + 1, 20)}</a></p>"
                      f"<p><a href='/api/clouds/status'>Status dekho</a></p>")
 
     if path == "/login/dropbox" or path.startswith("/login/dropbox/"):
