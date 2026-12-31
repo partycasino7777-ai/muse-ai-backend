@@ -34,7 +34,7 @@ never included in any message (status shows env NAMES only). Originals
 are still deleted only behind the owner-approval gate in
 blomp_backup.service (APPROVE_CLEANUP=0 default untouched).
 """
-import hashlib, json, os, threading, time, traceback
+import hashlib, json, logging, os, threading, time, traceback
 import urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -70,6 +70,17 @@ _watcher_started = False
 _watcher_lock = threading.Lock()
 _backup_running = False
 _backup_lock = threading.Lock()
+
+# Transfer progress must be visible in Render logs (2026-12-31: a
+# /transfer run was killed by a redeploy and left no trace at all).
+# Counts/ids only -- never secret values, never mail content.
+logger = logging.getLogger("cloud_telegram.transfer")
+if not logger.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    logger.addHandler(_h)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 
 def _env(env=None):
@@ -557,6 +568,11 @@ def start_mail_watcher_if_configured(env=None, store=None, http=None,
         check_interrupted_backup(env=env, send=send, state=state)
     except Exception:
         pass
+    try:  # unfinished transfer job + stale heartbeat -> auto-resume
+        maybe_resume_transfer(env=env, store=store, send=send,
+                              state=state)
+    except Exception:
+        pass
     with _watcher_lock:
         if _watcher_started:
             return {"mail_watcher": "already-started"}
@@ -719,6 +735,210 @@ def check_interrupted_backup(env=None, send=None, state=None, now=None,
         return True
     except Exception:
         return False
+
+
+# --------------------------------------------------------------------------
+# Persistent transfer job (Neon via mail-state store; ephemeral-memory
+# fallback flagged by make_mail_state kind and does NOT survive restart).
+# 2026-12-31 live failure: /transfer thread was killed by a redeploy
+# 3 min after starting, then free-instance spin-downs; nothing resumed,
+# nothing was logged, owner saw no movement. Now: job record is written
+# BEFORE work starts, heartbeat+batches_done+totals updated per batch,
+# marked finished only on completion, and startup auto-resumes an
+# unfinished job. Safety rules unchanged: strict re-verify before any
+# delete lives in blomp_backup.service and is untouched here.
+# --------------------------------------------------------------------------
+TRANSFER_JOB_KEY = "__transfer_job__"
+TRANSFER_HEARTBEAT_STALE = 20 * 60   # s: takeover / duplicate window
+TRANSFER_RESUME_GRACE = 120          # s: deploy-overlap grace at boot
+TRANSFER_MAX_RESUMES = 12            # then give up loudly, not forever
+_transfer_resume_lock = threading.Lock()
+_transfer_resume_pending = False
+
+
+def _transfer_job_get(env=None, state=None):
+    try:
+        state = state or make_mail_state(env)[0]
+        job = state.get_marker(TRANSFER_JOB_KEY) or {}
+        return job if isinstance(job, dict) else {}
+    except Exception:
+        return {}
+
+
+def _transfer_job_save(job, env=None, state=None):
+    try:
+        state = state or make_mail_state(env)[0]
+        state.save_marker(TRANSFER_JOB_KEY, job)
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def _transfer_job_claim(env=None, state=None, now=None, force=False):
+    """Claim the persistent transfer job. Returns (job, claimed).
+    Fresh active job (heartbeat < stale window) -> not claimed
+    (duplicate run refused/merged). Stale active job -> takeover,
+    keeping started_at/batches_done/totals, resumed_count+1.
+    Finished/none -> new job. Job is persisted before work starts."""
+    now = int(now or time.time())
+    job = _transfer_job_get(env=env, state=state)
+    if job.get("status") == "active":
+        heartbeat = int(job.get("heartbeat_at") or 0)
+        if not force and now - heartbeat < TRANSFER_HEARTBEAT_STALE:
+            return job, False
+        job = dict(job)
+        job["heartbeat_at"] = now
+        job["resumed_count"] = int(job.get("resumed_count") or 0) + 1
+        job["last_resumed_at"] = now
+        _transfer_job_save(job, env=env, state=state)
+        logger.info("transfer job takeover job=%s resumed_count=%s "
+                    "batches_done=%s", job.get("job_id"),
+                    job["resumed_count"], job.get("batches_done", 0))
+        return job, True
+    job = {"status": "active",
+           "job_id": hashlib.sha256(
+               f"transfer-{now}-{threading.get_ident()}-"
+               f"{os.urandom(6).hex()}".encode()
+           ).hexdigest()[:12],
+           "started_at": now, "heartbeat_at": now,
+           "batches_done": 0, "totals": {}, "resumed_count": 0,
+           "store_kind": make_mail_state(env)[1] if state is None
+           else "injected"}
+    _transfer_job_save(job, env=env, state=state)
+    logger.info("transfer job created job=%s store=%s",
+                job["job_id"], job["store_kind"])
+    return job, True
+
+
+def _transfer_job_heartbeat(job, env=None, state=None, now=None,
+                            batch_counts=None, totals=None):
+    if not job:
+        return
+    job["heartbeat_at"] = int(now or time.time())
+    if batch_counts is not None:
+        job["batches_done"] = int(job.get("batches_done") or 0) + 1
+        job["last_batch"] = {k: batch_counts.get(k) for k in (
+            "batch", "gmail_new", "gmail_verified", "gmail_deleted",
+            "gmail_trashed", "drive_deleted", "kept_unverified",
+            "freed_bytes", "pending_remaining")}
+    if totals is not None:
+        job["totals"] = {k: totals.get(k) for k in (
+            "batches", "gmail_new", "gmail_verified", "gmail_failed",
+            "drive_moved", "drive_failed", "gmail_deleted",
+            "gmail_trashed", "drive_deleted", "kept_unverified",
+            "delete_failed", "freed_bytes", "trashed_bytes",
+            "pending_remaining", "cap_hit")}
+    _transfer_job_save(job, env=env, state=state)
+
+
+def _transfer_job_finish(job, env=None, state=None, now=None,
+                         totals=None, error=None):
+    if not job:
+        return
+    job["status"] = "failed" if error else "finished"
+    job["finished_at"] = int(now or time.time())
+    job["heartbeat_at"] = job["finished_at"]
+    if totals is not None:
+        _transfer_job_heartbeat(job, env=env, state=state,
+                                now=job["finished_at"], totals=totals)
+    if error:
+        job["error"] = _short_error(str(error))
+    _transfer_job_save(job, env=env, state=state)
+    logger.info("transfer job %s job=%s batches_done=%s",
+                job["status"], job.get("job_id"),
+                job.get("batches_done", 0))
+
+
+def _transfer_batch_text(batch_no, counts, totals):
+    return (f"📤 Transfer batch {batch_no} sesh: copy "
+            f"{counts.get('gmail_new', 0) + counts.get('drive_moved', 0)}"
+            f", verified {counts.get('gmail_verified', 0)}, Google "
+            f"theke delete {counts.get('gmail_deleted', 0) + counts.get('drive_deleted', 0)}"
+            f", trash {counts.get('gmail_trashed', 0)}, rakha "
+            f"{counts.get('kept_unverified', 0)}, jayga khali "
+            f"{_human(counts.get('freed_bytes', 0))} — mot delete "
+            f"{totals.get('gmail_deleted', 0) + totals.get('drive_deleted', 0)}"
+            f", mot khali {_human(totals.get('freed_bytes', 0))}.")
+
+
+def maybe_resume_transfer(env=None, store=None, send=None,
+                          service_factory=None, state=None, now=None,
+                          background=True, _seen_heartbeat=None,
+                          boot=False):
+    """Startup/wake check: an unfinished transfer job means the
+    previous process died mid-transfer (redeploy/spin-down) ->
+    resume it in background and tell the owner. Deploy overlap is
+    handled by a grace window: if the heartbeat keeps moving, the
+    old process is still alive and we do not start a duplicate.
+    Never raises. Returns a status string."""
+    global _backup_running, _transfer_resume_pending
+    env = _env(env)
+    try:
+        job = _transfer_job_get(env=env, state=state)
+        if job.get("status") != "active":
+            return "none"
+        now_i = int(now or time.time())
+        heartbeat = int(job.get("heartbeat_at") or 0)
+        if _seen_heartbeat is not None and heartbeat != _seen_heartbeat:
+            return "alive-elsewhere"  # heartbeat moved: still running
+        age = now_i - heartbeat
+        # Boot: this process just started, so a short grace (with
+        # heartbeat-moved check) is enough. Non-boot (command/wake
+        # check while another process may legitimately be mid-batch):
+        # only take over a truly stale heartbeat.
+        min_age = TRANSFER_RESUME_GRACE if boot \
+            else TRANSFER_HEARTBEAT_STALE
+        if age < min_age:
+            with _transfer_resume_lock:
+                if _transfer_resume_pending:
+                    return "deferred"
+                _transfer_resume_pending = True
+            def _later():
+                global _transfer_resume_pending
+                with _transfer_resume_lock:
+                    _transfer_resume_pending = False
+                maybe_resume_transfer(
+                    env=env, store=store, send=send,
+                    service_factory=service_factory, state=state,
+                    background=background, _seen_heartbeat=heartbeat,
+                    boot=boot)
+            timer = threading.Timer(min_age - age + 5, _later)
+            timer.daemon = True
+            timer.start()
+            return "deferred"
+        if int(job.get("resumed_count") or 0) >= TRANSFER_MAX_RESUMES:
+            _transfer_job_finish(job, env=env, state=state,
+                                 error="resume limit reached")
+            notify_owner("❌ Transfer bar bar majhkhane bondho hoyeche "
+                         "(server restart) — auto-resume bondho korechi. "
+                         "Verify chara kichu delete hoy ni. Abar "
+                         "/transfer dao.", env=env, send=send)
+            return "gave-up"
+        with _backup_lock:
+            if _backup_running:
+                return "already-running"
+            _backup_running = True
+        logger.info("transfer resume starting job=%s batches_done=%s "
+                    "heartbeat_age=%ss", job.get("job_id"),
+                    job.get("batches_done", 0), age)
+        notify_owner("📤 Transfer abar chalu holo (server restart "
+                     "hoyechilo) — baki batch theke cholbe, verify "
+                     "charai kichu delete hobe na. Progress ekhanei "
+                     "janabo.", env=env, send=send)
+        if background:
+            threading.Thread(
+                target=_run_transfer_job,
+                args=(env, store, send, service_factory, state),
+                kwargs={"resume": True}, daemon=True,
+                name="cloud-transfer-resume").start()
+        else:
+            _run_transfer_job(env, store, send, service_factory,
+                              state=state, resume=True)
+        return "resumed"
+    except Exception:
+        traceback.print_exc()
+        return "error"
 
 
 def _progress_notify(env, send):
@@ -950,25 +1170,72 @@ def transfer_result_text(result, base=None):
     return "\n".join(lines)[:4000]
 
 
-def _run_transfer_job(env, store, send, service_factory, state=None):
+def _run_transfer_job(env, store, send, service_factory, state=None,
+                      job=None, resume=False):
     global _backup_running
     _backup_marker_set(env=env, state=state)
+    if job is None:
+        job, claimed = _transfer_job_claim(env=env, state=state,
+                                           force=resume)
+        if not claimed:
+            logger.info("transfer run refused: job %s already active "
+                        "(fresh heartbeat)", job.get("job_id"))
+            with _backup_lock:
+                _backup_running = False
+            _backup_marker_clear(env=env, state=state)
+            return ("⏳ Transfer already cholche — sesh hole "
+                    "Telegram-e janabo.")
+    logger.info("transfer %s job=%s batches_done=%s",
+                "resumed" if resume else "started", job.get("job_id"),
+                job.get("batches_done", 0))
+    last_heartbeat = [0]
+
+    def _account_progress(slot, stats):
+        # heartbeat at most once a minute during long batches
+        if time.time() - last_heartbeat[0] >= 60:
+            last_heartbeat[0] = time.time()
+            _transfer_job_heartbeat(job, env=env, state=state)
+        _progress_notify(env, send)(slot, stats)
+
+    def _batch_progress(batch_no, counts, totals):
+        _transfer_job_heartbeat(job, env=env, state=state,
+                                batch_counts=counts, totals=totals)
+        last_heartbeat[0] = time.time()
+        logger.info("transfer batch %s progress sent job=%s "
+                    "batches_done=%s", batch_no, job.get("job_id"),
+                    job.get("batches_done"))
+        notify_owner(_transfer_batch_text(batch_no, counts, totals),
+                     env=env, send=send)
+
     try:
         service = (service_factory or build_service)(env)
         import inspect
         kwargs = {}
-        if "progress" in inspect.signature(
-                service.run_transfer).parameters:
-            kwargs["progress"] = _progress_notify(env, send)
+        params = inspect.signature(service.run_transfer).parameters
+        if "progress" in params:
+            kwargs["progress"] = _account_progress
+        if "batch_progress" in params:
+            kwargs["batch_progress"] = _batch_progress
         result = service.run_transfer(**kwargs)
+        _transfer_job_finish(job, env=env, state=state, totals=result)
         text = transfer_result_text(result, base=_public_base(env))
         notify_owner(text, env=env, send=send)
         maybe_notify_storage_alerts(env=env, service=service, send=send)
         return text
     except Exception as e:
         traceback.print_exc()
-        text = (f"❌ Transfer failed: {_short_error(e)}\n"
-                "Verify chara kichu delete hoy ni. /clouds diye "
+        logger.exception("transfer job error job=%s", job.get("job_id"))
+        # Job stays ACTIVE so the next startup/wake auto-resumes;
+        # heartbeat backdated past the grace window so takeover is
+        # not blocked for the full stale window, resume cap prevents
+        # a forever loop. Nothing unverified was deleted.
+        job["last_error"] = _short_error(e)
+        _transfer_job_heartbeat(
+            job, env=env, state=state,
+            now=int(time.time()) - TRANSFER_RESUME_GRACE - 1)
+        text = (f"❌ Transfer majhkhane bondho: {_short_error(e)}\n"
+                "Verify chara kichu delete hoy ni. Server abar chalu "
+                "hole transfer nijei resume hobe; /clouds diye "
                 "status dekho.")
         notify_owner(text, env=env, send=send)
         return text
@@ -993,16 +1260,27 @@ def _transfer_command(env, store, send, service_factory, background,
             return ("⏳ Backup/transfer already cholche — sesh hole "
                     "Telegram-e janabo.")
         _backup_running = True
+    # Persist the job BEFORE work starts: if this process dies
+    # (redeploy/spin-down), startup auto-resumes from Neon state.
+    job, claimed = _transfer_job_claim(env=env, state=state)
+    if not claimed:
+        with _backup_lock:
+            _backup_running = False
+        return (f"⏳ Transfer already cholche (batch "
+                f"{job.get('batches_done', 0)} sesh) — progress + "
+                "result Telegram-ei janabo.")
     if background:
         threading.Thread(target=_run_transfer_job,
                          args=(env, store, send, service_factory, state),
+                         kwargs={"job": job},
                          daemon=True, name="cloud-transfer-now").start()
         return ("📤 Transfer chalu korechi: age copy, tarpor verify, "
                 "verify thik holei Google theke delete — jayga khali "
-                "hobe, notun mail asbe. Progress + final result "
-                "ekhanei janabo.")
+                "hobe, notun mail asbe. Proti batch-e progress + "
+                "final result ekhanei janabo. Server restart holeo "
+                "transfer nijei abar chalu hobe.")
     return _run_transfer_job(env, store, send, service_factory,
-                             state=state)
+                             state=state, job=job)
 
 
 

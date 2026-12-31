@@ -265,6 +265,11 @@ if __name__ == "__main__":
                 import cloud_telegram
                 # leftover backup marker = previous run died mid-backup
                 cloud_telegram.check_interrupted_backup()
+                # unfinished transfer job = previous process died
+                # mid-transfer (redeploy/spin-down) -> auto-resume
+                print("transfer resume check:",
+                      cloud_telegram.maybe_resume_transfer(boot=True),
+                      flush=True)
                 print(cloud_telegram.start_mail_watcher_if_configured(),
                       flush=True)
             except Exception as e:
