@@ -1,6 +1,6 @@
 import base64, email, imaplib, re
 from email import policy
-from .storage import sha256_bytes, pick_account
+from .storage import sha256_bytes, put_verified, short_error
 
 def safe_name(s): return re.sub(r"[^A-Za-z0-9._-]+","_", s or "file")[:120]
 
@@ -90,32 +90,49 @@ class GmailBackup:
             out.append((uid.decode() if isinstance(uid,bytes) else str(uid), raw))
         m.logout(); return out
     def backup(self, mailbox="INBOX", since=None, limit=None, known_ids=None):
-        """known_ids: set of message-ids already backed up (migration/dedupe)."""
+        """known_ids: set of message-ids already backed up (migration/dedupe).
+        Each message/attachment tries destinations in rank order with
+        fallback (put_verified); one item failing on ALL destinations is
+        counted {"failed": True, "error": ...} and the run continues --
+        it never aborts the whole backup. Originals are never touched."""
         known_ids=known_ids or set(); results=[]
         for uid,raw in self.fetch_uids(mailbox,since,limit):
-            meta=parse_eml(raw)
+            try:
+                meta=parse_eml(raw)
+            except Exception as e:
+                results.append({"message_id":f"uid-{uid}","failed":True,
+                                "error":short_error(e)}); continue
             mid=meta["message_id"] or f"uid-{uid}"
             if mid in known_ids:
                 results.append({"message_id":mid,"skipped":True}); continue
             digest=sha256_bytes(raw)
             key=f"gmail/{safe_name(self.account.email)}/{safe_name(mid)}.eml"
-            target=pick_account(self.storages, len(raw), self.overflow_threshold_pct)
-            if target is None: raise RuntimeError("No destination cloud (Blomp/Dropbox/TeraBox) has enough free space")
-            target.put_bytes(key, raw)
-            verified=target.verify(key, digest)
-            att_results=[]
+            target,verified,errors=put_verified(
+                self.storages, key, raw, self.overflow_threshold_pct, digest)
+            if target is None:
+                results.append({"message_id":mid,"key":key,"size":len(raw),
+                    "sha256":digest,"failed":True,"verified":False,
+                    "error":errors[0] if errors else "all destinations failed",
+                    "errors":errors,"attachments":[],
+                    "subject":meta["subject"]}); continue
+            att_results=[]; att_failed=0
             for att in meta["attachments"]:
                 akey=f"gmail/{safe_name(self.account.email)}/attachments/{safe_name(mid)}/{att['filename']}"
-                atarget=pick_account(self.storages, att["size"], self.overflow_threshold_pct)
-                if atarget is None: raise RuntimeError("No destination cloud has space for attachment")
-                atarget.put_bytes(akey, att["data"])
+                atarget,averified,aerrors=put_verified(
+                    self.storages, akey, att["data"],
+                    self.overflow_threshold_pct, sha256_bytes(att["data"]))
+                if atarget is None: att_failed+=1
                 att_results.append({"key":akey,"size":att["size"],
                     "large":att["size"]>=self.large_file_mb*1024*1024,
-                    "account":atarget.label,
-                    "verified":atarget.verify(akey, sha256_bytes(att["data"]))})
+                    "account":atarget.label if atarget else None,
+                    "provider":getattr(atarget,"provider",None) if atarget else None,
+                    "verified":bool(averified),
+                    "error":(aerrors[0] if aerrors and atarget is None else None)})
             results.append({"message_id":mid,"key":key,"size":len(raw),"sha256":digest,
                 "account":target.label,"provider":getattr(target,"provider","blomp"),
                 "verified":verified,"attachments":att_results,
+                "attachments_failed":att_failed,
+                "fallback_errors":errors,
                 "subject":meta["subject"]})
         return results
     def restore(self, storage, key):

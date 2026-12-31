@@ -1,5 +1,7 @@
-import os, time
-from .storage import BlompStorage, pick_account, transfer, large_files, sha256_bytes
+import os, time, traceback
+from .storage import (BlompStorage, pick_account, rank_destinations,
+                      put_verified, short_error, transfer, large_files,
+                      sha256_bytes)
 from .gmail_backup import GmailBackup, safe_name
 from .state import State
 
@@ -68,39 +70,65 @@ class BackupService:
             except Exception as e:
                 alerts.append(f"⚠️ Google {g.label} usage check failed: {e}")
         for s in self.storages:
-            if s.usage_pct()>=self.config.alert_threshold_pct:
-                alerts.append(f"⚠️ [{s.provider}] {s.label} is {s.usage_pct():.1f}% full "
-                              f"({human(s.free_bytes())} free) — threshold {self.config.alert_threshold_pct}%")
+            try:
+                if s.usage_pct()>=self.config.alert_threshold_pct:
+                    alerts.append(f"⚠️ [{s.provider}] {s.label} is {s.usage_pct():.1f}% full "
+                                  f"({human(s.free_bytes())} free) — threshold {self.config.alert_threshold_pct}%")
+            except Exception as e:
+                alerts.append(f"⚠️ [{s.provider}] {s.label} usage check "
+                              f"failed: {short_error(e)}")
         return alerts
 
     # -- Gmail -> chosen cloud ---------------------------------------------
     def run_backup(self, limit=None, since=None):
-        total=[]; covered=set()
+        """Per-account and per-item failures are counted, never fatal:
+        one broken account/destination must not abort the whole run.
+        Result adds "failed" (items + accounts) and sanitized
+        "first_error" alongside the original keys."""
+        total=[]; covered=set(); account_failures=[]
+        jobs=[]
         # accounts connected via multiple Google login: Gmail API, no app password
         for ga in getattr(self.config,"google",[]) or []:
             if not getattr(ga,"refresh_token",""): continue
             from .config import GmailAccount
-            gb=GmailBackup(GmailAccount(ga.index,ga.email,""),self.storages,
+            jobs.append(GmailBackup(GmailAccount(ga.index,ga.email,""),self.storages,
                            imap_factory=self.gmail_factory,
                            large_file_mb=self.config.large_file_mb,
                            overflow_threshold_pct=self.config.overflow_threshold_pct,
-                           google_account=ga)
-            results=gb.backup(since=since,limit=limit,known_ids=self.state.known_ids())
-            for r in results: self.state.record(r)
-            total+=results; covered.add((ga.email or "").lower())
+                           google_account=ga))
+            covered.add((ga.email or "").lower())
         for g in self.config.gmail:
             if (g.email or "").lower() in covered: continue  # API already did it
-            gb=GmailBackup(g,self.storages,imap_factory=self.gmail_factory,
+            jobs.append(GmailBackup(g,self.storages,imap_factory=self.gmail_factory,
                            large_file_mb=self.config.large_file_mb,
-                           overflow_threshold_pct=self.config.overflow_threshold_pct)
-            results=gb.backup(since=since,limit=limit,known_ids=self.state.known_ids())
+                           overflow_threshold_pct=self.config.overflow_threshold_pct))
+        for gb in jobs:
+            try:
+                results=gb.backup(since=since,limit=limit,
+                                  known_ids=self.state.known_ids())
+            except Exception as e:
+                traceback.print_exc()
+                account_failures.append(short_error(e)); continue
             for r in results: self.state.record(r)
             total+=results
-        new=[r for r in total if not r.get("skipped")]
-        self.state.log_run("backup",f"{len(new)} new")
-        return {"new":len(new),"skipped":len(total)-len(new),
-                "verified":sum(1 for r in new if r["verified"]),
-                "large_attachments":sum(1 for r in new for a in r["attachments"] if a["large"])}
+        new=[r for r in total if not r.get("skipped") and not r.get("failed")]
+        failed_items=[r for r in total if r.get("failed")]
+        first_error=None
+        if failed_items:
+            first_error=failed_items[0].get("error")
+        elif account_failures:
+            first_error=account_failures[0]
+        self.state.log_run("backup",f"{len(new)} new, "
+                           f"{len(failed_items)+len(account_failures)} failed")
+        return {"new":len(new),
+                "skipped":sum(1 for r in total if r.get("skipped")),
+                "failed":len(failed_items)+len(account_failures),
+                "failed_accounts":len(account_failures),
+                "attachments_failed":sum(r.get("attachments_failed",0) for r in new),
+                "first_error":first_error,
+                "verified":sum(1 for r in new if r.get("verified")),
+                "large_attachments":sum(1 for r in new
+                                        for a in r.get("attachments",[]) if a["large"])}
 
     def google_login_report(self):
         """Connected Google accounts + one login link per slot (Telegram /google)."""
@@ -127,27 +155,40 @@ class BackupService:
         Originals are NOT deleted here; cleanup is separately gated."""
         moved=[]; skipped=0; failed=[]
         for g in self.google_sources:
-            done_ids=self.state.google_transferred_ids(g.label)
-            files=sorted(g.list_files(), key=lambda f:(f["modified"],-f["size"]))
+            try:
+                done_ids=self.state.google_transferred_ids(g.label)
+                files=sorted(g.list_files(), key=lambda f:(f["modified"],-f["size"]))
+            except Exception as e:
+                traceback.print_exc()
+                failed.append({"name":g.label,"reason":short_error(e)}); continue
             for f in files:
                 if limit and len(moved)>=limit: break
                 if f["id"] in done_ids:
                     skipped+=1; continue
-                data=g.download(f["id"], f["mime"])
+                try:
+                    data=g.download(f["id"], f["mime"])
+                except Exception as e:
+                    traceback.print_exc()
+                    failed.append({"name":f["name"],"reason":short_error(e)})
+                    continue
                 digest=sha256_bytes(data)
-                dst=pick_account(self.storages, len(data), self.config.overflow_threshold_pct)
-                if dst is None:
-                    failed.append({"name":f["name"],"reason":"no destination space"}); continue
                 key=f"google-drive/{safe_name(g.label)}/{safe_name(f['name'])}"
-                dst.put_bytes(key, data)
-                verified=dst.verify(key, digest, len(data))
+                # fallback: try destinations in rank order until one
+                # stores + checksum/size-verifies; original kept unless
+                # a verified copy exists (cleanup stays separately gated)
+                dst,verified,errors=put_verified(
+                    self.storages, key, data,
+                    self.config.overflow_threshold_pct, digest)
+                if dst is None:
+                    failed.append({"name":f["name"],
+                        "reason":(errors[0] if errors else
+                                  "all destinations failed")
+                                 + "; Google original kept"}); continue
                 self.state.record_google_transfer(g.label,f["id"],f["name"],dst,key,
                                                   len(data),digest,verified)
-                if verified:
-                    moved.append({"name":f["name"],"key":key,"size":len(data),
-                                  "dst":dst.label,"provider":dst.provider,"verified":True})
-                else:
-                    failed.append({"name":f["name"],"reason":"destination verify failed; Google original kept"})
+                moved.append({"name":f["name"],"key":key,"size":len(data),
+                              "dst":dst.label,"provider":dst.provider,
+                              "verified":True,"fallback_errors":errors})
         self.state.log_run("google-drive-transfer",f"{len(moved)} moved")
         return {"moved":moved,"skipped":skipped,"failed":failed,
                 "pending_cleanup":len(self.state.google_pending_cleanup())}
@@ -186,7 +227,7 @@ class BackupService:
         for src in list(self.storages):
             try: before=src.usage_pct()
             except Exception as e:
-                failures.append({"account":src.label,"reason":str(e)}); continue
+                failures.append({"account":src.label,"reason":short_error(e)}); continue
             if before<threshold: continue
             lines.append(f"⚠️ [{src.provider}] {src.label} {before:.1f}% full "
                          f"(threshold {threshold}%)")
@@ -197,30 +238,42 @@ class BackupService:
                 if not objs: break
                 objs.sort(key=lambda o:(str(o.get("last_modified","")),-o["size"]))
                 obj=objs[0]
-                dst=pick_account([s for s in self.storages if s is not src],
-                                 obj["size"], threshold)
-                # destination must itself be below threshold (no ping-pong)
-                if dst is None or dst.usage_pct()>=threshold:
+                # destinations must themselves be below threshold
+                # (no ping-pong); ranked for fallback in try-order
+                candidates=[]
+                for s in rank_destinations(
+                        [x for x in self.storages if x is not src],
+                        obj["size"], threshold):
+                    try:
+                        if s.usage_pct()<threshold: candidates.append(s)
+                    except Exception:
+                        continue
+                if not candidates:
                     lines.append(f"  ❌ No destination below {threshold}% with space for {obj['key']}")
                     break
+                dst=candidates[0]
                 if not enabled:
                     lines.append(f"  📋 Would move {obj['key']} ({human(obj['size'])}) "
                                  f"-> [{dst.provider}] {dst.label} (report-only, OVERFLOW_ENABLED=0)")
                     break
                 try:
                     data=src.get_bytes(obj["key"]); digest=sha256_bytes(data)
-                    dst.put_bytes(obj["key"], data)
-                    verified=dst.verify(obj["key"], digest, len(data))
                 except Exception as e:
-                    verified=False; digest=""
-                    failures.append({"key":obj["key"],"reason":str(e)})
+                    traceback.print_exc()
+                    failures.append({"key":obj["key"],"reason":short_error(e)})
+                    lines.append(f"  ❌ Read failed for {obj['key']}; source kept")
+                    break
+                # fallback across destinations; source deleted ONLY
+                # after a checksum+size-verified copy (below)
+                dst,verified,errors=put_verified(candidates, obj["key"],
+                                                 data, threshold, digest)
                 if not verified:
-                    # fail-safe: source kept, partial destination removed
-                    try: dst.delete(obj["key"])
-                    except Exception: pass
-                    self.state.record_overflow(src,dst,obj["key"],obj["size"],digest,
-                                               False,False,"verify failed; source kept")
-                    lines.append(f"  ❌ Verify failed for {obj['key']} -> {dst.label}; source kept")
+                    for err in errors:
+                        failures.append({"key":obj["key"],"reason":err})
+                    self.state.record_overflow(src,candidates[0],obj["key"],
+                                               obj["size"],digest,False,False,
+                                               "all destinations failed; source kept")
+                    lines.append(f"  ❌ All destinations failed for {obj['key']}; source kept")
                     break
                 if getattr(dst,"experimental",False):
                     # TeraBox is experimental/unverified: keep the source
@@ -243,8 +296,12 @@ class BackupService:
                               "to":dst.label,"to_provider":dst.provider,"verified":True})
                 lines.append(f"  🔁 Moved {obj['key']} ({human(obj['size'])}) "
                              f"[{src.provider}] {src.label} -> [{dst.provider}] {dst.label} ✅ verified")
-            lines.append(f"  [{src.provider}] {src.label}: {before:.1f}% -> {src.usage_pct():.1f}% "
-                         f"({human(src.free_bytes())} free)")
+            try:
+                lines.append(f"  [{src.provider}] {src.label}: {before:.1f}% -> {src.usage_pct():.1f}% "
+                             f"({human(src.free_bytes())} free)")
+            except Exception as e:
+                lines.append(f"  [{src.provider}] {src.label}: {before:.1f}% -> "
+                             f"usage check failed ({short_error(e)})")
         if not lines:
             lines.append("✅ No cloud over overflow threshold.")
         self.state.log_run("overflow",f"{len(moved)} moved, enabled={enabled}")

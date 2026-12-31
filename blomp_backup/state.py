@@ -19,7 +19,8 @@ class State:
             self.db.execute("ALTER TABLE backups ADD COLUMN location TEXT DEFAULT 'blomp'")
         self.db.commit()
     def record(self, r):
-        if r.get("skipped"): return
+        # failed items are NOT recorded, so the next run retries them
+        if r.get("skipped") or r.get("failed"): return
         self.db.execute("INSERT OR REPLACE INTO backups(message_id,account,key,sha256,size,verified,ts,location) VALUES(?,?,?,?,?,?,?,?)",
             (r["message_id"],r["account"],r["key"],r["sha256"],r["size"],int(r["verified"]),time.time(),
              r.get("provider") or "blomp"))

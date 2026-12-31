@@ -1,4 +1,4 @@
-import hashlib, io
+import hashlib, io, re
 try:
     import boto3
     from botocore.config import Config as BotoConfig
@@ -54,20 +54,95 @@ class BlompStorage:
         return head.get("Metadata",{}).get("sha256")==actual
     def delete(self, key): self.client.delete_object(Bucket=self.bucket, Key=key)
 
+_EMAIL_RE=re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_URL_QUERY_RE=re.compile(r"(https?://[^\s?'\"]+)\?[^\s'\"]*")
+_COOKIE_HDR_RE=re.compile(r"(?i)(cookie\s*:\s*)[^\n]+")
+_BEARER_RE=re.compile(r"(?i)(bearer\s+)\S+")
+_SECRET_KV_RE=re.compile(
+    r"(?i)((?:access_token|refresh_token|id_token|token|cookie|password|"
+    r"secret|api[_-]?key|authorization|ndus|csrf\w*|session\w*)\s*[:=]\s*)\S+")
+_LONG_TOKEN_RE=re.compile(r"[A-Za-z0-9_\-+/=]{24,}")
+
+def sanitize_error_text(text, limit=200):
+    """Redact emails, URL query strings, cookies/tokens/secrets and
+    long token-like strings from an error message; truncate."""
+    s=str(text or "")
+    s=_COOKIE_HDR_RE.sub(r"\1[redacted]", s)
+    s=_URL_QUERY_RE.sub(r"\1?[redacted]", s)
+    s=_BEARER_RE.sub(r"\1[redacted]", s)
+    s=_SECRET_KV_RE.sub(r"\1[redacted]", s)
+    s=_EMAIL_RE.sub("[email]", s)
+    s=_LONG_TOKEN_RE.sub("[redacted]", s)
+    s=" ".join(s.split())
+    return s[:limit]
+
+def short_error(exc, limit=200):
+    """'TypeName: sanitized message' for Telegram/logs; never leaks
+    emails, tokens, cookies or URL query strings."""
+    if isinstance(exc, BaseException):
+        msg=sanitize_error_text(str(exc), limit=limit)
+        return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return sanitize_error_text(exc, limit=limit)
+
+def rank_destinations(storages, needed_bytes=0, threshold_pct=None):
+    """All destinations that fit, in try-order for fallback uploads:
+    below-threshold before at/above-threshold, solid (Blomp/Dropbox)
+    before experimental (TeraBox), most free space first within each
+    tier. A destination whose free/usage check RAISES is skipped, not
+    fatal -- one broken cloud must not abort the whole backup."""
+    ranked=[]
+    for s in storages or []:
+        try:
+            free=s.free_bytes()
+            if free<needed_bytes: continue
+            over=False
+            if threshold_pct is not None:
+                over=s.usage_pct()>=threshold_pct
+        except Exception:
+            continue
+        ranked.append((over, bool(getattr(s,"experimental",False)), -free, s))
+    ranked.sort(key=lambda t:(t[0], t[1], t[2]))
+    return [s for _over,_exp,_negfree,s in ranked]
+
 def pick_account(storages, needed_bytes=0, threshold_pct=None):
     """Automatic cloud selection across ALL destinations (Blomp/Dropbox/
     TeraBox): most free space that fits; accounts below the overflow
-    threshold are preferred so a filling cloud is skipped automatically."""
-    candidates=[s for s in storages if s.free_bytes()>=needed_bytes]
-    if not candidates: return None
-    if threshold_pct is not None:
-        under=[s for s in candidates if s.usage_pct()<threshold_pct]
-        if under: candidates=under
-    # Experimental destinations (TeraBox) are last resort within the
-    # pool: a verified Blomp/Dropbox copy is preferred for new files.
-    solid=[s for s in candidates if not getattr(s,"experimental",False)]
-    if solid: candidates=solid
-    return max(candidates, key=lambda s: s.free_bytes())
+    threshold are preferred so a filling cloud is skipped automatically.
+    Experimental destinations (TeraBox) are last resort within the pool:
+    a verified Blomp/Dropbox copy is preferred for new files."""
+    ranked=rank_destinations(storages, needed_bytes, threshold_pct)
+    return ranked[0] if ranked else None
+
+def put_verified(storages, key, data, threshold_pct=None, digest=None):
+    """Upload data trying destinations in rank order until one stores
+    AND checksum/size-verifies it. Returns (storage, True, errors) on
+    success, (None, False, errors) if every destination fails.
+    errors = sanitized short summaries, one per failed destination.
+    Partial copies on failed destinations are removed best-effort."""
+    digest=digest or sha256_bytes(data)
+    errors=[]
+    ranked=rank_destinations(storages, len(data), threshold_pct)
+    if not ranked:
+        return None, False, ["no destination cloud has enough free space"]
+    for dst in ranked:
+        stored=False
+        try:
+            dst.put_bytes(key, data); stored=True
+            if dst.verify(key, digest, len(data)):
+                return dst, True, errors
+            errors.append(sanitize_error_text(
+                f"{getattr(dst,'provider','?')}/{dst.label}: "
+                "verify failed (checksum/size mismatch)"))
+        except Exception as e:
+            errors.append(sanitize_error_text(
+                f"{getattr(dst,'provider','?')}/{dst.label}: "
+                f"{short_error(e)}"))
+        if stored:
+            # remove only the unverified copy we just wrote; never
+            # delete a pre-existing copy when the upload itself failed
+            try: dst.delete(key)
+            except Exception: pass
+    return None, False, errors
 
 def transfer(src, dst, key, dst_key=None, verify=True):
     """Copy one object between Blomp accounts, checksum-verified."""
