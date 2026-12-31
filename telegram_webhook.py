@@ -23,6 +23,10 @@ import hmac, json, os, time
 import urllib.parse, urllib.request
 
 import income_cloud
+try:
+    import cloud_telegram
+except Exception:  # cloud commands must never break existing commands
+    cloud_telegram = None
 
 SHOP_URL = "https://muse-ai-company.web.app/"
 DEFAULT_BASE = "https://muse-ai-backend-mnma.onrender.com"
@@ -39,9 +43,14 @@ MENU = [
     ("⏸ Pause Automation", "pause"), ("▶️ Resume Automation", "resume"),
     ("🔴 Emergency Stop", "stopall"),
 ]
-PHONE_COMMANDS = ("/status", "/battery", "/storage", "/pending", "/tick",
-                  "/disable", "/enable", "/forcestop", "/uninstall",
-                  "/pause", "/resume")
+# NOTE: /storage is the CLOUD storage report (owner request 2026-12-31:
+# everything from Telegram); phone storage moved to /phonestorage.
+PHONE_COMMANDS = ("/status", "/battery", "/phonestorage", "/pending",
+                  "/tick", "/disable", "/enable", "/forcestop",
+                  "/uninstall", "/pause", "/resume")
+CLOUD_COMMANDS = ("/clouds", "/google", "/mail", "/backup", "/overflow",
+                  "/storage", "/alerts", "/cloudhelp", "/transfermail",
+                  "/automail")
 INCOME_COMMANDS = {
     "/income": None, "/dashboard": "dashboard", "/research": "research",
     "/discover": "discover", "/opportunities": "opp", "/platforms": "social",
@@ -59,7 +68,13 @@ HELP_PUBLIC = ("🤖 Muse AI — digital marketing services & shop\n"
                "/help — this list")
 HELP_OWNER = (HELP_PUBLIC + "\n\nOwner:\n/income — income control panel (19 sections)\n"
               "/earnings /opportunities /discover /report\n"
-              "/status /battery /storage /pending /tick — queued to phone\n"
+              "☁️ Cloud: /clouds /storage /google /mail /backup /overflow\n"
+              "/alerts /cloudhelp — sob cloud + mail Telegram theke\n"
+              "/transfermail <from_slot> <to_slot> — ek mail theke onno\n"
+              "mail-e sob mail+Drive copy (confirm button lagbe)\n"
+              "/automail <from> <to> on|off — purono mail-e notun mail\n"
+              "ashle auto-copy\n"
+              "/status /battery /phonestorage /pending /tick — queued to phone\n"
               "/disable /enable /forcestop <pkg> — queued to phone\n"
               "/uninstall <pkg> — RED, approve button first\n"
               "/pause /resume — phone automation (queued)\n"
@@ -141,7 +156,8 @@ def _edit_or_send(chat_id, message_id, text, keyboard=None):
 
 
 def menu_keyboard():
-    rows = []
+    rows = [[{"text": "☁️ Clouds", "callback_data": "cloud:clouds"},
+             {"text": "📧 Mail", "callback_data": "cloud:mail"}]]
     for i in range(0, len(MENU), 2):
         rows.append([{"text": label, "callback_data": f"inc:{key}"}
                      for label, key in MENU[i:i + 2]])
@@ -282,6 +298,22 @@ def handle_message(msg):
                        "Stars in the shop; crypto (USDT/TON/TRX) is verified "
                        "on-chain. For a refund/problem, reply here with your "
                        "order ID — the owner will review it.")
+    elif cmd in CLOUD_COMMANDS:
+        if not owner:
+            _send(chat_id, "🔒 Owner-only command.")
+            return "rejected: non-owner"
+        if cloud_telegram is None:
+            _send(chat_id, "⚠️ Cloud module unavailable — /income cholche, "
+                           "cloud pore abar try koro.")
+            return "cloud module unavailable"
+        try:
+            text_out, kb = cloud_telegram.handle_cloud_command(
+                cmd, " ".join(parts[1:]))
+        except Exception as e:  # cloud failure never breaks other commands
+            text_out, kb = (f"⚠️ Cloud command-e somossa "
+                            f"({type(e).__name__}) — kichu delete hoy ni, "
+                            "abar try koro."), None
+        _send(chat_id, text_out, kb)
     elif cmd in INCOME_COMMANDS or cmd in PHONE_COMMANDS:
         if not owner:
             _send(chat_id, "🔒 Owner-only command.")
@@ -343,6 +375,41 @@ def handle_callback(cb):
         _edit_or_send(chat_id, message_id, "❌ Rejected — nothing queued.")
         answer("Rejected")
         return "phone reject"
+    if data.startswith("cloud_transfer_approve:") or \
+            data.startswith("cloud_transfer_reject:"):
+        if cloud_telegram is None:
+            answer("Cloud module unavailable")
+            return "cloud module unavailable"
+        if data.startswith("cloud_transfer_reject:"):
+            _edit_or_send(chat_id, message_id,
+                          "❌ Mail transfer batil — kichui copy/delete "
+                          "hoy ni.")
+            answer("Rejected")
+            return "transfer reject"
+        try:
+            _, from_slot, to_slot = data.split(":", 2)
+            text_out = cloud_telegram.start_transfer_background(
+                int(from_slot), int(to_slot))
+        except Exception as e:
+            text_out = (f"⚠️ Transfer chalu hoy ni ({type(e).__name__}) — "
+                        "kichu delete hoy ni.")
+        _edit_or_send(chat_id, message_id, text_out)
+        answer("Transfer started")
+        return "transfer approve"
+    if data.startswith("cloud:"):
+        if cloud_telegram is None:
+            answer("Cloud module unavailable")
+            return "cloud module unavailable"
+        cmd = "/" + data.split(":", 1)[1]
+        try:
+            text_out, kb = cloud_telegram.handle_cloud_command(cmd)
+        except Exception as e:
+            text_out, kb = (f"⚠️ Cloud command-e somossa "
+                            f"({type(e).__name__})."), None
+        _edit_or_send(chat_id, message_id, text_out,
+                      kb or cloud_telegram.cloud_menu_keyboard())
+        answer()
+        return f"cloud {cmd}"
     if data == "inc:menu":
         _edit_or_send(chat_id, message_id, menu_text(), menu_keyboard())
         answer()

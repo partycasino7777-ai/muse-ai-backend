@@ -236,5 +236,13 @@ if __name__ == "__main__":
                 print("cloud backup scheduler error:", type(e).__name__,
                       flush=True)
         threading.Thread(target=_cloud_scheduler, daemon=True).start()
+        def _mail_watcher():
+            try:
+                import cloud_telegram
+                print(cloud_telegram.start_mail_watcher_if_configured(),
+                      flush=True)
+            except Exception as e:
+                print("mail watcher error:", type(e).__name__, flush=True)
+        threading.Thread(target=_mail_watcher, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

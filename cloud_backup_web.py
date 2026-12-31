@@ -186,8 +186,16 @@ def status(env=None, store=None):
         encryption = "fernet"
     except Exception:
         encryption = "unavailable (cryptography missing)"
+    try:
+        import cloud_telegram
+        mail_watch = cloud_telegram.mail_watch_status(env, store)
+    except Exception:
+        mail_watch = {"watcher_started": False,
+                      "env_missing": ["TG_TOKEN", "TG_CHAT"],
+                      "ready": False}
     return {
         "service": "cloud-backup",
+        "mail_watch": mail_watch,
         "flow": "Google (Gmail+Drive) is SOURCE -> Blomp/Dropbox/TeraBox",
         "ready_for_google_login": not _missing(env, REQUIRED_LOGIN_ENV),
         "ready_for_backup": not _missing(env, REQUIRED_BACKUP_ENV),
@@ -267,6 +275,14 @@ def handle_get(path, query=None, env=None, store=None, http=None):
         # A connected account may now satisfy the scheduler gate.
         threading.Thread(target=start_scheduler_if_configured,
                          daemon=True).start()
+        # ...and the new-mail watcher gate (Telegram mail alerts).
+        def _start_mail_watcher():
+            try:
+                import cloud_telegram
+                cloud_telegram.start_mail_watcher_if_configured(env=env)
+            except Exception:
+                pass
+        threading.Thread(target=_start_mail_watcher, daemon=True).start()
         return _html(200,
                      f"<h2>Login hoye geche!</h2>"
                      f"<p>Slot {result['slot']}: "
@@ -314,7 +330,27 @@ def start_scheduler_if_configured(env=None, store=None):
                                   a["refresh_token"])
                     for a in connected]
             service = BackupService(config)
-            Scheduler(service, bot=None, config=config).start_thread()
+            # Telegram notifications for scheduled events (alerts,
+            # overflow, daily report) via send-only adapter; it never
+            # polls, so the webhook receiver stays sole update owner.
+            bot = None
+            try:
+                import cloud_telegram
+                if str(env.get("TG_TOKEN", "")).strip() and \
+                        str(env.get("TG_CHAT", "")).strip():
+                    bot = cloud_telegram.TelegramNotifyBot(env=env)
+                    _orig_run_backup = service.run_backup
+
+                    def _run_backup_notify(*a, **kw):
+                        result = _orig_run_backup(*a, **kw)
+                        cloud_telegram.notify_owner(
+                            cloud_telegram.backup_result_text(result),
+                            env=env)
+                        return result
+                    service.run_backup = _run_backup_notify
+            except Exception:
+                bot = None
+            Scheduler(service, bot=bot, config=config).start_thread()
             _scheduler_started = True
             return {"scheduler": "started",
                     "google_accounts": len(config.google),
