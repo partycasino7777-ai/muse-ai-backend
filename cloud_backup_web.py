@@ -429,7 +429,7 @@ def status(env=None, store=None, dropbox_store=None):
         "token_encryption": encryption,
         "connected_google_slots": connected if connected_known else "unknown",
         "scheduler_started": _scheduler_started,
-        "login_links": [f"/login/google/{i}" for i in range(1, 21)],
+        "login_links": [f"/login/google/{i}" for i in range(1, 51)],
         "dropbox": dropbox_status,
         "terabox": terabox_status,
         "note": "Values are never shown. Originals deleted only after "
@@ -457,8 +457,8 @@ def handle_get(path, query=None, env=None, store=None, http=None,
 
     if path.startswith("/login/google/"):
         tail = path.rsplit("/", 1)[-1]
-        if not tail.isdigit() or not 1 <= int(tail) <= 20:
-            return _json(400, {"error": "slot must be 1-20"})
+        if not tail.isdigit() or not 1 <= int(tail) <= 50:
+            return _json(400, {"error": "slot must be 1-50"})
         missing = _missing(env, REQUIRED_LOGIN_ENV)
         if missing:
             return _json(503, {"error": "cloud backup not configured yet",

@@ -599,8 +599,8 @@ def _clouds_text(env, store, service_factory):
 def _google_text(env, store):
     by_slot = {a["slot"]: a for a in connected_accounts(env, store)}
     base = _public_base(env)
-    lines = ["🔐 Google account (slot 1-20):"]
-    for slot in range(1, 21):
+    lines = ["🔐 Google account (slot 1-50):"]
+    for slot in range(1, 51):
         acc = by_slot.get(slot)
         if acc:
             lines.append(f"  Slot {slot}: ✅ {acc.get('email', '')}")
@@ -1035,7 +1035,7 @@ def _parse_slots(arg):
     if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
         return None
     from_slot, to_slot = int(parts[0]), int(parts[1])
-    if not (1 <= from_slot <= 20 and 1 <= to_slot <= 20) \
+    if not (1 <= from_slot <= 50 and 1 <= to_slot <= 50) \
             or from_slot == to_slot:
         return None
     return from_slot, to_slot, parts[2:] if len(parts) > 2 else []
