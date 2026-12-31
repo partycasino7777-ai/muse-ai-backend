@@ -88,7 +88,7 @@ def payload(path):
     if path == "/api/status":
         return {"company": "MUSE AI COMPANY", "status": "ok", "mode": "sandbox",
                 "payments": "disabled-sandbox-only", "order_storage": "postgres" if DATABASE_URL else "memory", "time_us_east": now,
-                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*", "/api/clouds/status", "/login/google/<1-5>", "/oauth/callback"]}
+                "endpoints": ["/health", "/api/status", "/api/products", "POST /api/orders", "GET /api/orders/<id>", "/api/income/*", "POST /telegram/webhook", "/api/telegram/*", "/api/clouds/status", "/login/google/<1-5>", "/oauth/callback", "/login/dropbox/<1-3>", "/oauth/dropbox/callback"]}
     if path == "/api/products":
         return {"products": PRODUCTS, "count": len(PRODUCTS),
                 "currency": ["USD", "Telegram Stars"], "mode": "sandbox"}
@@ -129,8 +129,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"error": "webhook module unavailable"}, 503); return
             code, data = telegram_webhook.handle_admin("GET", path, dict(self.headers))
             self._send(data, code); return
-        if path in ("/api/clouds/status", "/oauth/callback") or \
-                path.startswith("/login/google/"):
+        if path in ("/api/clouds/status", "/oauth/callback",
+                    "/oauth/dropbox/callback", "/login/dropbox") or \
+                path.startswith("/login/google/") or \
+                path.startswith("/login/dropbox/"):
             if cloud_backup_web is None:
                 self._send({"error": "cloud backup module unavailable"}, 503); return
             try:

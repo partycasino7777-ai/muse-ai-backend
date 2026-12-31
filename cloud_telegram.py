@@ -172,6 +172,10 @@ def build_service(env=None, store=None):
                           config.google_client_id,
                           config.google_client_secret,
                           a["refresh_token"]) for a in accounts]
+    try:  # Dropbox destinations connected via /login/dropbox (Neon)
+        cbw.inject_dropbox_accounts(config, env)
+    except Exception:
+        pass  # Dropbox must never break Google/Blomp commands
     return BackupService(config)
 
 
