@@ -17,6 +17,10 @@ class State:
         cols={r[1] for r in self.db.execute("PRAGMA table_info(backups)")}
         if "location" not in cols:
             self.db.execute("ALTER TABLE backups ADD COLUMN location TEXT DEFAULT 'blomp'")
+        # transfer mode: Google original deleted only after destination
+        # copy re-verifies; cleaned=1 once that delete succeeded
+        if "cleaned" not in cols:
+            self.db.execute("ALTER TABLE backups ADD COLUMN cleaned INTEGER DEFAULT 0")
         # Gmail API ids already backed up: lets a capped run skip known
         # mail WITHOUT downloading it again (header Message-ID dedupe
         # alone forced a fetch first). Failed/oversize ids are never
@@ -79,10 +83,29 @@ class State:
         return {r[0] for r in self.db.execute(
             "SELECT file_id FROM google_transfers WHERE verified=1")}
     def google_pending_cleanup(self):
-        rows=self.db.execute("""SELECT id,google_account,file_id,name,dst_provider
+        rows=self.db.execute("""SELECT id,google_account,file_id,name,dst_provider,
+            dst_account,key,size,sha256
             FROM google_transfers WHERE verified=1 AND cleaned=0""")
-        return [dict(zip(["id","google_account","file_id","name","dst_provider"],r))
+        return [dict(zip(["id","google_account","file_id","name","dst_provider",
+                          "dst_account","key","size","sha256"],r))
                 for r in rows]
+    def gmail_pending_transfer_delete(self):
+        """Verified Gmail backups whose Google original still exists.
+        Includes TeraBox copies: transfer mode (owner-approved
+        2026-12-31) may delete those ONLY after strict re-verify in
+        service.transfer_delete_verified. Other cleanup paths keep
+        using verified_ids(), which still excludes TeraBox."""
+        rows=self.db.execute("""SELECT b.message_id,b.account,b.key,b.sha256,
+            b.size,COALESCE(b.location,'blomp'),g.gmail_id
+            FROM backups b LEFT JOIN gmail_api_ids g
+              ON g.message_id=b.message_id
+            WHERE b.verified=1 AND COALESCE(b.cleaned,0)=0""")
+        return [dict(zip(["message_id","account","key","sha256","size",
+                          "provider","gmail_id"],r)) for r in rows]
+    def mark_gmail_cleaned(self, message_id):
+        self.db.execute("UPDATE backups SET cleaned=1 WHERE message_id=?",
+                        (message_id,))
+        self.db.commit()
     def mark_google_cleaned(self, transfer_id):
         self.db.execute("UPDATE google_transfers SET cleaned=1 WHERE id=?",(transfer_id,))
         self.db.commit()

@@ -106,6 +106,30 @@ class GmailApiReader:
         # Gmail returns base64url without padding
         return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
 
+    def delete_message(self, gmail_id):
+        """Delete ONE Gmail original. Permanent delete needs the full
+        mail scope (https://mail.google.com/); tokens granted only
+        gmail.modify get 403 there, so fall back to trash (modify
+        scope allows it; space frees when trash empties). Returns
+        "deleted" or "trashed"; raises on any other failure so the
+        caller never claims a delete that did not happen."""
+        r = self.http.delete(f"{GMAIL_BASE}/messages/{gmail_id}",
+                             headers=self._headers(), timeout=60)
+        if r.status_code in (200, 204):
+            return "deleted"
+        if r.status_code == 404:  # already gone: goal state reached
+            return "deleted"
+        if r.status_code in (401, 403):
+            r2 = self.http.post(
+                f"{GMAIL_BASE}/messages/{gmail_id}/trash",
+                headers=self._headers(), timeout=60)
+            if r2.status_code in (200, 204):
+                return "trashed"
+            if r2.status_code == 404:
+                return "deleted"
+            raise google_http_error("Gmail API trash", r2)
+        raise google_http_error("Gmail API delete", r)
+
     def fetch_all(self, query=None, limit=None):
         return [(mid, self.fetch_raw(mid))
                 for mid in self.list_message_ids(query=query, limit=limit)]

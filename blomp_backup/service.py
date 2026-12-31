@@ -2,7 +2,7 @@ import os, time, traceback
 from .storage import (BlompStorage, pick_account, rank_destinations,
                       put_verified, short_error, transfer, large_files,
                       sha256_bytes)
-from .gmail_backup import GmailBackup, safe_name
+from .gmail_backup import GmailBackup, GmailApiReader, safe_name
 from .google_errors import is_invalid_grant, OversizeError
 from .state import State
 
@@ -306,6 +306,216 @@ class BackupService:
                 "max_file_bytes":max_file_bytes,
                 "max_drive_files_per_run":cap,
                 "pending_cleanup":len(self.state.google_pending_cleanup())}
+
+
+    # -- TRANSFER MODE (owner-approved 2026-12-31) -------------------------
+    def _dst_for(self, provider, label):
+        for st in self.storages:
+            if st.label == label and \
+                    getattr(st, "provider", None) == provider:
+                return st
+        for st in self.storages:  # label-only fallback (unique in practice)
+            if st.label == label:
+                return st
+        return None
+
+    def _strict_reverify(self, provider, label, key, sha256, size):
+        """Re-verify the destination copy RIGHT BEFORE deleting the
+        Google original. Every destination's verify() is strict:
+        Blomp/Dropbox download + SHA-256, TeraBox re-list (size match)
+        + download + SHA-256. Any doubt/exception -> False -> keep."""
+        dst = self._dst_for(provider, label)
+        if dst is None or not key or not sha256:
+            return False
+        try:
+            return bool(dst.verify(key, sha256, size))
+        except Exception:
+            return False
+
+    def transfer_delete_verified(self, gmail_deleters=None, limit=300):
+        """Delete Google originals whose destination copy STRICTLY
+        re-verifies intact. This is the owner-approved transfer path
+        (/transfer command = his explicit approval, 2026-12-31):
+        unlike the APPROVE_CLEANUP cleanup paths it may delete when
+        the only copy is on TeraBox, but ONLY after the strict
+        re-verify above passes. Overflow/rebalance guards and
+        verified_ids() are untouched. Failed/skipped/unverified
+        items are never in the pending registries, so never deleted.
+        gmail_deleters: optional {email_lower: callable(gmail_id)->str}
+        for tests; default builds GmailApiReader per Google account."""
+        out = {"gmail_deleted": 0, "gmail_trashed": 0, "drive_deleted": 0,
+               "kept_unverified": 0, "kept_no_gmail_id": 0,
+               "delete_failed": 0, "freed_bytes": 0, "trashed_bytes": 0,
+               "pending_remaining": 0, "per_slot": {}}
+        def slot_stats(slot):
+            return out["per_slot"].setdefault(
+                slot, {"gmail_deleted": 0, "gmail_trashed": 0,
+                       "drive_deleted": 0, "kept": 0, "freed_bytes": 0})
+        # Gmail originals
+        deleters = dict(gmail_deleters or {})
+        by_safe_email = {}
+        for ga in getattr(self.config, "google", []) or []:
+            if getattr(ga, "email", ""):
+                by_safe_email[safe_name(ga.email)] = ga
+        gmail_pending = self.state.gmail_pending_transfer_delete()
+        drive_pending = self.state.google_pending_cleanup()
+        # cap verify+delete work per batch (TeraBox strict verify
+        # downloads each file); the rest continues next batch
+        budget = limit
+        for row in gmail_pending:
+            if budget is not None and budget <= 0:
+                out["pending_remaining"] += 1
+                continue
+            if budget is not None:
+                budget -= 1
+            key = row.get("key") or ""
+            parts = key.split("/")
+            ga = by_safe_email.get(parts[1]) if len(parts) > 2 else None
+            slot = getattr(ga, "index", None)
+            st = slot_stats(slot)
+            if not row.get("gmail_id"):
+                out["kept_no_gmail_id"] += 1; st["kept"] += 1; continue
+            if not self._strict_reverify(row.get("provider"),
+                                         row.get("account"), key,
+                                         row.get("sha256"),
+                                         row.get("size")):
+                out["kept_unverified"] += 1; st["kept"] += 1; continue
+            email = (getattr(ga, "email", "") or "").lower()
+            deleter = deleters.get(email)
+            if deleter is None:
+                if ga is None or not getattr(ga, "refresh_token", ""):
+                    out["kept_no_gmail_id"] += 1; st["kept"] += 1; continue
+                deleter = GmailApiReader(ga).delete_message
+                deleters[email] = deleter
+            try:
+                how = deleter(row["gmail_id"])
+            except Exception as e:
+                traceback.print_exc()
+                out["delete_failed"] += 1; st["kept"] += 1
+                out.setdefault("first_delete_error", short_error(e))
+                continue
+            self.state.mark_gmail_cleaned(row["message_id"])
+            if how == "trashed":
+                out["gmail_trashed"] += 1; st["gmail_trashed"] += 1
+                out["trashed_bytes"] += row.get("size") or 0
+            else:
+                out["gmail_deleted"] += 1; st["gmail_deleted"] += 1
+                out["freed_bytes"] += row.get("size") or 0
+                st["freed_bytes"] += row.get("size") or 0
+        # Drive originals
+        by_label = {g.label: g for g in self.google_sources}
+        for row in drive_pending:
+            if budget is not None and budget <= 0:
+                out["pending_remaining"] += 1
+                continue
+            if budget is not None:
+                budget -= 1
+            g = by_label.get(row["google_account"])
+            slot = getattr(g, "slot", None) if g else None
+            st = slot_stats(slot)
+            if g is None:
+                out["kept_unverified"] += 1; st["kept"] += 1; continue
+            if not self._strict_reverify(row.get("dst_provider"),
+                                         row.get("dst_account"),
+                                         row.get("key"),
+                                         row.get("sha256"),
+                                         row.get("size")):
+                out["kept_unverified"] += 1; st["kept"] += 1; continue
+            try:
+                g.delete(row["file_id"])
+            except Exception as e:
+                traceback.print_exc()
+                out["delete_failed"] += 1; st["kept"] += 1
+                out.setdefault("first_delete_error", short_error(e))
+                continue
+            self.state.mark_google_cleaned(row["id"])
+            out["drive_deleted"] += 1; st["drive_deleted"] += 1
+            out["freed_bytes"] += row.get("size") or 0
+            st["freed_bytes"] += row.get("size") or 0
+        self.state.log_run(
+            "transfer-delete",
+            f"gmail {out['gmail_deleted']} deleted/"
+            f"{out['gmail_trashed']} trashed, drive "
+            f"{out['drive_deleted']} deleted, kept "
+            f"{out['kept_unverified'] + out['kept_no_gmail_id']}")
+        return out
+
+    def run_transfer(self, progress=None, max_batches=6, pause_seconds=45,
+                     rate_limit_pause_seconds=150, sleep=None):
+        """Owner-approved TRANSFER: loop small batches of
+        backup -> strict re-verify -> delete Google original, so
+        Google space actually frees and new mail can arrive.
+        Pauses between batches respect Gmail rate limits (longer
+        backoff when a batch hit rateLimitExceeded/429). Capped
+        batches per run bounds Render free-instance time/memory;
+        dedupe registries make the next /transfer continue safely."""
+        sleep = sleep or time.sleep
+        agg = {"batches": 0, "gmail_new": 0, "gmail_verified": 0,
+               "gmail_failed": 0, "drive_moved": 0, "drive_failed": 0,
+               "skipped_large": 0, "gmail_deleted": 0, "gmail_trashed": 0,
+               "drive_deleted": 0, "kept_unverified": 0,
+               "kept_no_gmail_id": 0, "delete_failed": 0,
+               "freed_bytes": 0, "trashed_bytes": 0, "cap_hit": False,
+               "needs_relogin": [], "first_error": None,
+               "first_delete_error": None, "pending_remaining": 0,
+               "per_slot": {}}
+        for batch in range(1, max_batches + 1):
+            backup = self.run_backup(progress=progress)
+            try:
+                drive = self.transfer_google_drive()
+            except Exception as e:
+                traceback.print_exc()
+                drive = {"moved": [], "failed": [{"reason": short_error(e)}],
+                         "skipped_large": [], "cap_hit": False,
+                         "needs_relogin": []}
+            deleted = self.transfer_delete_verified()
+            agg["batches"] = batch
+            agg["gmail_new"] += backup.get("new", 0)
+            agg["gmail_verified"] += backup.get("verified", 0)
+            agg["gmail_failed"] += backup.get("failed", 0)
+            agg["drive_moved"] += len(drive.get("moved") or [])
+            agg["drive_failed"] += len(drive.get("failed") or [])
+            agg["skipped_large"] += len(backup.get("skipped_large") or []) \
+                + len(drive.get("skipped_large") or [])
+            for k in ("gmail_deleted", "gmail_trashed", "drive_deleted",
+                      "kept_unverified", "kept_no_gmail_id",
+                      "delete_failed", "freed_bytes", "trashed_bytes"):
+                agg[k] += deleted.get(k, 0)
+            for slot, st in (deleted.get("per_slot") or {}).items():
+                cur = agg["per_slot"].setdefault(
+                    slot, {"gmail_deleted": 0, "gmail_trashed": 0,
+                           "drive_deleted": 0, "kept": 0,
+                           "freed_bytes": 0})
+                for k, v in st.items():
+                    cur[k] = cur.get(k, 0) + v
+            agg["cap_hit"] = bool(backup.get("cap_hit")
+                                  or drive.get("cap_hit")
+                                  or deleted.get("pending_remaining"))
+            for slot in (backup.get("needs_relogin") or []) + \
+                    (drive.get("needs_relogin") or []):
+                if slot not in agg["needs_relogin"]:
+                    agg["needs_relogin"].append(slot)
+            if agg["first_error"] is None:
+                agg["first_error"] = backup.get("first_error")
+            agg["pending_remaining"] = deleted.get(
+                "pending_remaining", 0)
+            if agg["first_delete_error"] is None:
+                agg["first_delete_error"] = deleted.get(
+                    "first_delete_error")
+            made_progress = (backup.get("new", 0)
+                             or len(drive.get("moved") or [])
+                             or deleted.get("gmail_deleted", 0)
+                             or deleted.get("gmail_trashed", 0)
+                             or deleted.get("drive_deleted", 0))
+            if not agg["cap_hit"] or not made_progress:
+                break
+            if batch < max_batches:
+                err = str(backup.get("first_error") or "")
+                if "rateLimitExceeded" in err or "429" in err:
+                    sleep(rate_limit_pause_seconds)
+                else:
+                    sleep(pause_seconds)
+        return agg
 
     def cleanup_google_originals(self):
         """Delete Google Drive originals ONLY with APPROVE_CLEANUP=1 AND the

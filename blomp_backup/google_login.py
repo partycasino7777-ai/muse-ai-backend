@@ -47,6 +47,11 @@ SCOPES = [
     # modify is needed for approved cleanup of originals
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.modify",
+    # full mail scope: permanent delete of transferred originals in
+    # owner-approved transfer mode (gmail.modify only allows trash).
+    # Existing tokens keep their old scope until the slot re-logins;
+    # transfer mode falls back to trash for those.
+    "https://mail.google.com/",
 ]
 
 
