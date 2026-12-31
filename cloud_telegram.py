@@ -42,7 +42,7 @@ import cloud_backup_web as cbw
 
 CLOUD_COMMANDS = ("/clouds", "/google", "/mail", "/backup", "/overflow",
                   "/storage", "/alerts", "/cloudhelp", "/transfermail",
-                  "/automail")
+                  "/automail", "/transfer")
 MAIL_ENV = ["TG_TOKEN", "TG_CHAT", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]
 GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 DEFAULT_BASE = "https://muse-ai-backend-mnma.onrender.com"
@@ -55,6 +55,8 @@ HELP_CLOUD = (
     "/google — connected Google account + login link\n"
     "/mail — latest mail gulo (sender, subject, time)\n"
     "/backup — ekhoni Gmail backup + Drive transfer chalao\n"
+    "/transfer — TRANSFER mode: copy + verify hole Google theke "
+    "delete, jayga khali hobe (owner approval)\n"
     "/overflow — full cloud theke onno cloud-e transfer check\n"
     "/alerts — storage alert (daily report button-e ache)\n"
     "/transfermail <from> <to> — ek mail theke onno mail-e sob "
@@ -140,6 +142,7 @@ def cloud_menu_keyboard():
         [("📧 Mail", "cloud:mail"), ("🔐 Google", "cloud:google")],
         [("▶️ Backup now", "cloud:backup"),
          ("🔁 Overflow", "cloud:overflow")],
+        [("📤 Transfer (copy+verify+delete)", "cloud:transfer")],
         [("🚨 Alerts", "cloud:alerts"), ("📊 Report", "cloud:report")],
     ]
     return {"inline_keyboard": [
@@ -839,6 +842,117 @@ def _backup_command(env, store, send, service_factory, background,
     return _run_backup_job(env, store, send, service_factory, state=state)
 
 
+def transfer_result_text(result, base=None):
+    r = result or {}
+    lines = ["📤 Transfer sesh (copy → verify → Google theke delete):",
+             f"Batch: {r.get('batches', 0)}ta",
+             f"Gmail: {r.get('gmail_new', 0)} notun copy, "
+             f"{r.get('gmail_verified', 0)} verified, "
+             f"{r.get('gmail_failed', 0)} failed (rakha ache)",
+             f"Drive: {r.get('drive_moved', 0)} file copy+verified, "
+             f"{r.get('drive_failed', 0)} failed (rakha ache)",
+             f"🗑️ Google theke delete: Gmail "
+             f"{r.get('gmail_deleted', 0)}ta, Drive "
+             f"{r.get('drive_deleted', 0)}ta — pray "
+             f"{_human(r.get('freed_bytes', 0))} jayga khali holo"]
+    if r.get("gmail_trashed"):
+        lines.append(
+            f"♻️ Gmail {r['gmail_trashed']}ta trash-e geche "
+            f"({_human(r.get('trashed_bytes', 0))}) — permanent delete "
+            "permission nai bole; trash khali holei jayga free hobe. "
+            "Slot abar login korle permanent delete hobe.")
+    for slot in sorted((r.get("per_slot") or {}),
+                       key=lambda x: (x is None, x)):
+        st = r["per_slot"][slot]
+        lines.append(
+            f"  Slot {slot}: Gmail delete {st.get('gmail_deleted', 0)}"
+            f"/trash {st.get('gmail_trashed', 0)}, Drive delete "
+            f"{st.get('drive_deleted', 0)}, rakha {st.get('kept', 0)}, "
+            f"khali {_human(st.get('freed_bytes', 0))}")
+    kept = (r.get("kept_unverified", 0)
+            + r.get("kept_no_gmail_id", 0))
+    if kept:
+        lines.append(f"⚠️ {kept}ta delete hoy ni — destination copy "
+                     "verify hoy ni bole Google-ei rakha ache.")
+    if r.get("delete_failed"):
+        lines.append(f"⚠️ {r['delete_failed']}ta delete fail — "
+                     "original rakha ache, porer /transfer-e abar try "
+                     "hobe.")
+        if r.get("first_delete_error"):
+            lines.append("Prothom delete error: "
+                         + _short_error(str(r["first_delete_error"])))
+    if r.get("skipped_large"):
+        lines.append(f"⚠️ {r['skipped_large']}ta boro mail/file skip "
+                     "(50MB-r beshi) — original Google-ei ache.")
+    if r.get("needs_relogin"):
+        lines.append("🔐 Abar login lagbe slot: "
+                     + ", ".join(str(x) for x in r["needs_relogin"])
+                     + (f" — {base}/login/google/<slot>" if base else ""))
+    if r.get("cap_hit") or r.get("pending_remaining"):
+        lines.append("ℹ️ Aro baki ache — abar /transfer dile porer "
+                     "batch cholbe (duplicate hobe na).")
+    else:
+        lines.append("✅ Ei muhurte transfer korar moto ar kichu baki "
+                     "nai.")
+    return "\n".join(lines)[:4000]
+
+
+def _run_transfer_job(env, store, send, service_factory, state=None):
+    global _backup_running
+    _backup_marker_set(env=env, state=state)
+    try:
+        service = (service_factory or build_service)(env)
+        import inspect
+        kwargs = {}
+        if "progress" in inspect.signature(
+                service.run_transfer).parameters:
+            kwargs["progress"] = _progress_notify(env, send)
+        result = service.run_transfer(**kwargs)
+        text = transfer_result_text(result, base=_public_base(env))
+        notify_owner(text, env=env, send=send)
+        maybe_notify_storage_alerts(env=env, service=service, send=send)
+        return text
+    except Exception as e:
+        traceback.print_exc()
+        text = (f"❌ Transfer failed: {_short_error(e)}\n"
+                "Verify chara kichu delete hoy ni. /clouds diye "
+                "status dekho.")
+        notify_owner(text, env=env, send=send)
+        return text
+    finally:
+        _backup_marker_clear(env=env, state=state)
+        with _backup_lock:
+            _backup_running = False
+
+
+def _transfer_command(env, store, send, service_factory, background,
+                      state=None):
+    """Owner-only (webhook enforces): /transfer IS the owner's
+    explicit approval to delete Google originals after complete,
+    verified transfer (2026-12-31)."""
+    global _backup_running
+    status = cbw.status(env=env, store=store)
+    if not status["ready_for_backup"] or \
+            not connected_accounts(env, store):
+        return _not_ready_text(env, store)
+    with _backup_lock:
+        if _backup_running:
+            return ("⏳ Backup/transfer already cholche — sesh hole "
+                    "Telegram-e janabo.")
+        _backup_running = True
+    if background:
+        threading.Thread(target=_run_transfer_job,
+                         args=(env, store, send, service_factory, state),
+                         daemon=True, name="cloud-transfer-now").start()
+        return ("📤 Transfer chalu korechi: age copy, tarpor verify, "
+                "verify thik holei Google theke delete — jayga khali "
+                "hobe, notun mail asbe. Progress + final result "
+                "ekhanei janabo.")
+    return _run_transfer_job(env, store, send, service_factory,
+                             state=state)
+
+
+
 def _run_overflow_job(env, send, service_factory):
     try:
         service = (service_factory or build_service)(env)
@@ -882,6 +996,9 @@ def handle_cloud_command(cmd, arg="", env=None, store=None, http=None,
     if cmd == "/backup":
         return _backup_command(env, store, send, service_factory,
                                background, state=state), None
+    if cmd == "/transfer":
+        return _transfer_command(env, store, send, service_factory,
+                                 background, state=state), None
     if cmd == "/overflow":
         status = cbw.status(env=env, store=store)
         if not status["ready_for_backup"]:

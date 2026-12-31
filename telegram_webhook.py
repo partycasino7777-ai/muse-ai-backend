@@ -50,7 +50,7 @@ PHONE_COMMANDS = ("/status", "/battery", "/phonestorage", "/pending",
                   "/uninstall", "/pause", "/resume")
 CLOUD_COMMANDS = ("/clouds", "/google", "/mail", "/backup", "/overflow",
                   "/storage", "/alerts", "/cloudhelp", "/transfermail",
-                  "/automail")
+                  "/automail", "/transfer")
 INCOME_COMMANDS = {
     "/income": None, "/dashboard": "dashboard", "/research": "research",
     "/discover": "discover", "/opportunities": "opp", "/platforms": "social",
@@ -269,9 +269,34 @@ def opportunities_page(page=0):
     return "\n".join(lines)[:4000], _back_keyboard([nav] if nav else None)
 
 
-def _is_owner(chat_id):
+# Extra bot admins (owner request 2026-12-31): his other Telegram
+# account @chimesell1 gets the same command access as the owner chat.
+# Telegram's `from.username` cannot be spoofed by another account.
+# Env TG_ADMIN_USERS (comma list, with/without @) adds more usernames;
+# TG_ADMIN_IDS adds numeric user ids. Notifications still go to TG_CHAT.
+_DEFAULT_ADMIN_USERS = {"chimesell1"}
+
+
+def _admin_users():
+    users = set(_DEFAULT_ADMIN_USERS)
+    for part in _env("TG_ADMIN_USERS").split(","):
+        part = part.strip().lstrip("@").lower()
+        if part:
+            users.add(part)
+    return users
+
+
+def _is_owner(chat_id, user=None):
     owner = owner_chat()
-    return bool(owner) and str(chat_id) == owner
+    if owner and str(chat_id) == owner:
+        return True
+    user = user or {}
+    username = str(user.get("username") or "").strip().lstrip("@").lower()
+    if username and username in _admin_users():
+        return True
+    uid = str(user.get("id") or "")
+    admin_ids = {x.strip() for x in _env("TG_ADMIN_IDS").split(",") if x.strip()}
+    return bool(uid) and uid in admin_ids
 
 
 def _queue_phone(chat_id, cmd, arg):
@@ -294,7 +319,7 @@ def handle_message(msg):
     parts = text.split()
     cmd = parts[0].split("@")[0].lower() if parts else ""
     arg = parts[1] if len(parts) > 1 else ""
-    owner = _is_owner(chat_id)
+    owner = _is_owner(chat_id, msg.get("from"))
 
     if cmd in ("/start", "/help"):
         _send(chat_id, HELP_OWNER if owner else HELP_PUBLIC)
@@ -373,7 +398,7 @@ def handle_callback(cb):
         except Exception:
             pass
 
-    if not _is_owner(chat_id):
+    if not _is_owner(chat_id, cb.get("from")):
         answer("Owner only")
         return "rejected: non-owner"
     if data.startswith("phone_approve:"):
