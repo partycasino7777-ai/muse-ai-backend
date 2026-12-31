@@ -263,6 +263,8 @@ if __name__ == "__main__":
         def _mail_watcher():
             try:
                 import cloud_telegram
+                # leftover backup marker = previous run died mid-backup
+                cloud_telegram.check_interrupted_backup()
                 print(cloud_telegram.start_mail_watcher_if_configured(),
                       flush=True)
             except Exception as e:

@@ -1088,10 +1088,22 @@ def start_scheduler_if_configured(env=None, store=None):
                     _orig_run_backup = service.run_backup
 
                     def _run_backup_notify(*a, **kw):
-                        result = _orig_run_backup(*a, **kw)
+                        # same interrupted-marker + progress as /backup
+                        cloud_telegram._backup_marker_set(env=env)
+                        try:
+                            kw.setdefault(
+                                "progress",
+                                cloud_telegram._progress_notify(env, None))
+                            result = _orig_run_backup(*a, **kw)
+                        except Exception:
+                            cloud_telegram._backup_marker_clear(env=env)
+                            raise
                         cloud_telegram.notify_owner(
-                            cloud_telegram.backup_result_text(result),
+                            cloud_telegram.backup_result_text(
+                                result,
+                                base=cloud_telegram._public_base(env)),
                             env=env)
+                        cloud_telegram._backup_marker_clear(env=env)
                         return result
                     service.run_backup = _run_backup_notify
             except Exception:

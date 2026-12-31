@@ -202,7 +202,8 @@ def _access_token(http, env, account):
     from blomp_backup.google_login import refresh_access_token
     return refresh_access_token(
         http, str(env.get("GOOGLE_CLIENT_ID", "")).strip(),
-        str(env.get("GOOGLE_CLIENT_SECRET", "")), account["refresh_token"])
+        str(env.get("GOOGLE_CLIENT_SECRET", "")), account["refresh_token"],
+        slot=account.get("slot"))
 
 
 def _gmail_list(http, token, query, max_results):
@@ -211,7 +212,8 @@ def _gmail_list(http, token, query, max_results):
                  params={"q": query, "maxResults": str(max_results)},
                  timeout=30)
     if r.status_code != 200:
-        raise RuntimeError(f"Gmail list failed ({r.status_code})")
+        from blomp_backup.google_errors import google_http_error
+        raise google_http_error("Gmail list", r)
     return [m["id"] for m in (r.json().get("messages") or [])]
 
 
@@ -224,7 +226,8 @@ def _gmail_meta(http, token, message_id):
                          ("metadataHeaders", "Date")],
                  timeout=30)
     if r.status_code != 200:
-        raise RuntimeError(f"Gmail get failed ({r.status_code})")
+        from blomp_backup.google_errors import google_http_error
+        raise google_http_error("Gmail get", r)
     data = r.json()
     headers = {h.get("name", "").lower(): h.get("value", "")
                for h in (data.get("payload") or {}).get("headers") or []}
@@ -494,6 +497,10 @@ def start_mail_watcher_if_configured(env=None, store=None, http=None,
     Returns status dict; never raises, never polls Telegram updates."""
     global _watcher_started
     env = _env(env)
+    try:  # previous backup died mid-run? warn owner (never breaks boot)
+        check_interrupted_backup(env=env, send=send, state=state)
+    except Exception:
+        pass
     with _watcher_lock:
         if _watcher_started:
             return {"mail_watcher": "already-started"}
@@ -539,8 +546,13 @@ def _short_error(exc):
             else "error"
 
 
-def backup_result_text(backup=None, drive=None):
+def backup_result_text(backup=None, drive=None, base=None):
+    base = (base or DEFAULT_BASE).rstrip("/")
     lines = ["✅ Backup sesh"]
+    skipped_large = 0
+    cap_hit = False
+    needs_relogin = []
+    max_file_bytes = None
     if backup is not None:
         lines.append(f"Gmail: {backup.get('new', 0)} notun, "
                      f"{backup.get('skipped', 0)} skipped, "
@@ -556,6 +568,10 @@ def backup_result_text(backup=None, drive=None):
         if backup.get("attachments_failed"):
             lines.append(f"⚠️ {backup['attachments_failed']} attachment "
                          f"save hoyni — mail-er .eml verified ache.")
+        skipped_large += len(backup.get("skipped_large") or [])
+        cap_hit = cap_hit or bool(backup.get("cap_hit"))
+        needs_relogin += list(backup.get("needs_relogin") or [])
+        max_file_bytes = backup.get("max_file_bytes") or max_file_bytes
     if drive is not None:
         moved = drive.get("moved") or []
         total = sum(m.get("size", 0) for m in moved)
@@ -567,7 +583,102 @@ def backup_result_text(backup=None, drive=None):
                 str((drive["failed"][0] or {}).get("reason", ""))))
         lines.append("Google original rakha ache — delete hobe shudhu "
                      "tomar approval-r pore.")
+        skipped_large += len(drive.get("skipped_large") or [])
+        cap_hit = cap_hit or bool(drive.get("cap_hit"))
+        needs_relogin += list(drive.get("needs_relogin") or [])
+        max_file_bytes = drive.get("max_file_bytes") or max_file_bytes
+    if skipped_large:
+        cap_mb = (f"{max_file_bytes // (1024 * 1024)}MB"
+                  if max_file_bytes else "limit")
+        lines.append(f"⚠️ {skipped_large}ta boro mail/file skip hoyeche "
+                     f"({cap_mb}-r beshi) — original Google-ei ache, "
+                     f"delete hoy ni.")
+    if cap_hit:
+        lines.append("ℹ️ Ei run-e batch limit sesh — abar /backup dile "
+                     "porer batch hobe (duplicate hobe na).")
+    for slot in dict.fromkeys(needs_relogin):
+        lines.append(f"🔐 Slot {slot} abar login lagbe (token expired/"
+                     f"revoked): {base}/login/google/{slot}")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Interrupted-backup detection: marker in the mail-state store (Neon in
+# production). Set before a backup job, cleared after its result
+# notify. If the process dies mid-backup (Render restart/OOM), the
+# marker survives and startup warns the owner. Best-effort throughout:
+# marker problems must never break backup or startup.
+# --------------------------------------------------------------------------
+BACKUP_MARKER_KEY = "__backup_running__"
+BACKUP_MARKER_MIN_AGE = 120  # seconds
+
+
+def _backup_marker_set(env=None, state=None, now=None):
+    try:
+        state = state or make_mail_state(env)[0]
+        state.save_marker(BACKUP_MARKER_KEY,
+                          {"started_at": int(now or time.time())})
+        return True
+    except Exception:
+        return False
+
+
+def _backup_marker_clear(env=None, state=None):
+    try:
+        state = state or make_mail_state(env)[0]
+        state.save_marker(BACKUP_MARKER_KEY, {})
+        return True
+    except Exception:
+        return False
+
+
+def check_interrupted_backup(env=None, send=None, state=None, now=None,
+                             _defer=True):
+    """Startup check: a leftover marker older than 2 min means the
+    previous backup died mid-run (server restart) -> notify owner and
+    clear. A younger marker gets a deferred re-check. Never raises.
+    Returns True when the owner was notified."""
+    env = _env(env)
+    try:
+        state = state or make_mail_state(env)[0]
+        marker = state.get_marker(BACKUP_MARKER_KEY) or {}
+        started = int(marker.get("started_at") or 0)
+        if not started:
+            return False
+        age = int(now or time.time()) - started
+        if age < BACKUP_MARKER_MIN_AGE:
+            if _defer:  # re-check once it is old enough
+                timer = threading.Timer(
+                    BACKUP_MARKER_MIN_AGE - age + 5,
+                    lambda: check_interrupted_backup(
+                        env=env, send=send, state=state, _defer=False))
+                timer.daemon = True
+                timer.start()
+            return False
+        _backup_marker_clear(env=env, state=state)  # clear first: once
+        notify_owner("⚠️ Backup majhkhane bondho hoyechilo (server "
+                     "restart) — kichu delete hoy ni. Abar /backup dao, "
+                     "baki batch theke cholbe (duplicate hobe na).",
+                     env=env, send=send)
+        return True
+    except Exception:
+        return False
+
+
+def _progress_notify(env, send):
+    """Per-account Gmail progress callback for run_backup: slot +
+    counts only, never emails. Naturally throttled (once/account)."""
+    def _progress(slot, stats):
+        stats = stats or {}
+        text = (f"📧 Slot {slot} Gmail sesh: {stats.get('new', 0)} notun, "
+                f"{stats.get('failed', 0)} failed, "
+                f"{stats.get('skipped', 0)} skipped")
+        if stats.get("skipped_large"):
+            text += f", {stats['skipped_large']} boro skip"
+        if stats.get("needs_relogin"):
+            text += " — 🔐 abar login lagbe"
+        notify_owner(text, env=env, send=send)
+    return _progress
 
 
 def overflow_result_text(result):
@@ -669,11 +780,21 @@ def _mail_text(env, store, http, arg):
     return text[:4000]
 
 
-def _run_backup_job(env, store, send, service_factory):
+def _run_backup_job(env, store, send, service_factory, state=None):
     global _backup_running
+    # interrupted-backup marker: cleared after result notify below;
+    # if the process dies mid-run, startup check warns the owner
+    _backup_marker_set(env=env, state=state)
     try:
         service = (service_factory or build_service)(env)
-        backup = service.run_backup()
+        # progress kwarg only when the service accepts it (fakes in
+        # tests may not); never retry a real run on TypeError
+        import inspect
+        if "progress" in inspect.signature(service.run_backup).parameters:
+            backup = service.run_backup(
+                progress=_progress_notify(env, send))
+        else:
+            backup = service.run_backup()
         drive = None
         try:
             drive = service.transfer_google_drive()
@@ -682,9 +803,10 @@ def _run_backup_job(env, store, send, service_factory):
             notify_owner(f"⚠️ Drive transfer-e somossa: {_short_error(e)}\n"
                          "Gmail backup hoyeche, Google original rakha ache.",
                          env=env, send=send)
-        notify_owner(backup_result_text(backup, drive), env=env, send=send)
+        text = backup_result_text(backup, drive, base=_public_base(env))
+        notify_owner(text, env=env, send=send)
         maybe_notify_storage_alerts(env=env, service=service, send=send)
-        return backup_result_text(backup, drive)
+        return text
     except Exception as e:
         traceback.print_exc()  # full detail -> Render logs only
         text = (f"❌ Backup failed: {_short_error(e)}\n"
@@ -692,11 +814,13 @@ def _run_backup_job(env, store, send, service_factory):
         notify_owner(text, env=env, send=send)
         return text
     finally:
+        _backup_marker_clear(env=env, state=state)
         with _backup_lock:
             _backup_running = False
 
 
-def _backup_command(env, store, send, service_factory, background):
+def _backup_command(env, store, send, service_factory, background,
+                    state=None):
     global _backup_running
     status = cbw.status(env=env, store=store)
     if not status["ready_for_backup"] or \
@@ -708,11 +832,11 @@ def _backup_command(env, store, send, service_factory, background):
         _backup_running = True
     if background:
         threading.Thread(target=_run_backup_job,
-                         args=(env, store, send, service_factory),
+                         args=(env, store, send, service_factory, state),
                          daemon=True, name="cloud-backup-now").start()
         return ("▶️ Backup chalu korechi (Gmail + Drive → je cloud-e "
                 "beshi free jayga). Sesh hole ekhanei result janabo.")
-    return _run_backup_job(env, store, send, service_factory)
+    return _run_backup_job(env, store, send, service_factory, state=state)
 
 
 def _run_overflow_job(env, send, service_factory):
@@ -757,7 +881,7 @@ def handle_cloud_command(cmd, arg="", env=None, store=None, http=None,
         return _mail_text(env, store, http, arg), None
     if cmd == "/backup":
         return _backup_command(env, store, send, service_factory,
-                               background), None
+                               background, state=state), None
     if cmd == "/overflow":
         status = cbw.status(env=env, store=store)
         if not status["ready_for_backup"]:
@@ -848,7 +972,8 @@ def _gmail_list_all(http, token, query=""):
                      headers={"Authorization": f"Bearer {token}"},
                      params=params, timeout=60)
         if r.status_code != 200:
-            raise RuntimeError(f"Gmail list failed ({r.status_code})")
+            from blomp_backup.google_errors import google_http_error
+            raise google_http_error("Gmail list", r)
         data = r.json()
         ids += [m["id"] for m in (data.get("messages") or [])]
         page_token = data.get("nextPageToken")
@@ -880,7 +1005,8 @@ def copy_one_message(http, env, src, dst, message_id, state,
                  headers={"Authorization": f"Bearer {src_token}"},
                  params={"format": "raw"}, timeout=60)
     if r.status_code != 200:
-        raise RuntimeError(f"Gmail get raw failed ({r.status_code})")
+        from blomp_backup.google_errors import google_http_error
+        raise google_http_error("Gmail get raw", r)
     data = r.json()
     raw = data.get("raw") or ""
     if not raw:
@@ -898,7 +1024,8 @@ def copy_one_message(http, env, src, dst, message_id, state,
                               "neverMarkSpam": "true"},
                       json={"raw": raw, "labelIds": labels}, timeout=60)
         if r.status_code not in (200, 201):
-            raise RuntimeError(f"Gmail import failed ({r.status_code})")
+            from blomp_backup.google_errors import google_http_error
+            raise google_http_error("Gmail import", r)
     except Exception:
         state.release(claim_key, dedupe_id)
         raise
@@ -947,7 +1074,8 @@ def _drive_copy_all(http, env, src, dst, state, notify=None):
                           params={"uploadType": "multipart"},
                           data=body, timeout=600)
             if r.status_code not in (200, 201):
-                raise RuntimeError(f"Drive upload failed ({r.status_code})")
+                from blomp_backup.google_errors import google_http_error
+                raise google_http_error("Drive upload", r)
             copied += 1
         except Exception:
             state.release(claim_key, f["id"])
