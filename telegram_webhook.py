@@ -19,7 +19,7 @@ owner-only (chat id == TG_CHAT). Public: /start /help /shop /paysupport.
 The bot token is read from env per call and never logged or returned.
 Stdlib only, $0, no new bot.
 """
-import hmac, json, os, time
+import hashlib, hmac, json, os, time
 import urllib.parse, urllib.request
 
 import income_cloud
@@ -98,6 +98,16 @@ def webhook_enabled():
     return bool(_env("TELEGRAM_WEBHOOK_SECRET") and _env("TG_TOKEN"))
 
 
+def _secret_token():
+    """Telegram requires secret_token ASCII-alphanumeric 1-256 chars.
+    Owner may set any secret in env; derive a valid token from it so
+    setup never fails on format. Verification uses the same derivation."""
+    raw = _env("TELEGRAM_WEBHOOK_SECRET")
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def maybe_auto_setup_webhook():
     """On startup, if owner set TELEGRAM_RECEIVER=cloud plus TG_TOKEN and
     TELEGRAM_WEBHOOK_SECRET in host env, register the webhook directly.
@@ -109,7 +119,7 @@ def maybe_auto_setup_webhook():
     try:
         tg_call("setWebhook",
                 url=public_base() + "/telegram/webhook",
-                secret_token=_env("TELEGRAM_WEBHOOK_SECRET"),
+                secret_token=_secret_token(),
                 allowed_updates=["message", "callback_query"],
                 drop_pending_updates=False)
         return "webhook set"
@@ -456,7 +466,8 @@ def handle_webhook(headers, body):
     for k, v in (headers or {}).items():
         if k.lower() == "x-telegram-bot-api-secret-token":
             got = v
-    if not hmac.compare_digest(got, secret):
+    if not (hmac.compare_digest(got, _secret_token())
+            or hmac.compare_digest(got, secret)):
         return 401, {"error": "bad webhook secret"}
     update = body or {}
     update_id = update.get("update_id")
@@ -486,7 +497,7 @@ def handle_admin(method, path, headers):
                                   "in Render env first"}
         resp = tg_call("setWebhook",
                        url=public_base() + "/telegram/webhook",
-                       secret_token=_env("TELEGRAM_WEBHOOK_SECRET"),
+                       secret_token=_secret_token(),
                        allowed_updates=["message", "callback_query"],
                        drop_pending_updates=False)
         income_cloud.log_activity("webhook_setup", public_base())
