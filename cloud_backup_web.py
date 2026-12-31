@@ -599,7 +599,13 @@ def terabox_connect_page(slot, error=""):
 encrypted (তালাবদ্ধ) হয়ে save হবে</b>। Chat-এ যাবে না, Muse দেখবে না।</p>
 <ol>
 <li>তোমার admin code দাও</li>
-<li>TeraBox-এর cookie-টা paste করো (<code>ndus=</code> দিয়ে শুরু অংশটা থাকতে হবে)</li>
+<li>Cookie Editor-এ <code>ndus</code>-এর <b>শুধু Value-টা</b> paste
+করলেই হবে — <code>ndus=</code> লিখতে হবে না, page নিজে বসিয়ে নেবে।
+চাইলে পুরো cookie-টাও paste করা যাবে।</li>
+<li>খেয়াল করো: <b>Domain <code>.terabox.com</code></b> লেখা
+<code>ndus</code>-টাই নেবে। <b>Host Only</b> লেখা
+<code>dm.terabox.com</code>-এরটা নেবে না, আর
+<code>ndut_fmt</code>/<code>ndut_fmv</code>-ও না।</li>
 <li>Connect চাপো</li>
 </ol>
 <form method="post" action="/connect/terabox/{slot}" autocomplete="off">
@@ -637,47 +643,124 @@ def _reset_terabox_rate_limit():
         _terabox_attempts.clear()
 
 
+_COOKIE_NAME_RE = None  # compiled lazily (re is not a top-level import)
+_NDUS_MIN_LEN = 16
+
+
+def _clean_cookie_value(value):
+    """Strip spaces/quotes a paste commonly adds around a value."""
+    value = str(value or "").strip()
+    while len(value) >= 2 and value[0] == value[-1] and \
+            value[0] in "\"'":
+        value = value[1:-1].strip()
+    return value.replace(" ", "").replace("\t", "")
+
+
 def validate_terabox_cookie(cookie):
-    """Format check only; returns cleaned cookie or raises ValueError
-    with a plain Bengali message (never echoes the cookie)."""
+    """Forgiving format check; returns a normalized cookie header.
+
+    Accepts a bare ndus value, ``ndus=value``, ``ndus= value``, a
+    quoted value, ``ndus: value``, and a full Cookie header string
+    (ndus plus csrfToken/browserid/lang/ndut_fmt/jstoken2/... — the
+    extra cookies are preserved, ndus is normalized). Raises
+    ValueError with a plain Bengali message that never echoes input.
+    """
+    global _COOKIE_NAME_RE
+    if _COOKIE_NAME_RE is None:
+        import re
+        _COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
     cookie = str(cookie or "").strip()
     if not cookie:
-        raise ValueError("Cookie দাওনি। TeraBox cookie-টা paste করো।")
-    if "\r" in cookie or "\n" in cookie or \
-            any(ord(c) < 32 for c in cookie):
+        raise ValueError("Cookie দাওনি। ndus-এর Value-টা paste করো।")
+    if any(ord(c) < 32 for c in cookie):
         raise ValueError("Cookie-টা ঠিকমতো paste হয়নি। "
                          "এক লাইনে পুরোটা paste করো।")
-    if not TERABOX_COOKIE_MIN_LEN <= len(cookie) <= TERABOX_COOKIE_MAX_LEN:
-        raise ValueError("Cookie-টা হয় খুব ছোট, নয় খুব বড়। "
-                         "পুরো cookie-টা paste করেছো তো?")
-    ndus = ""
+    if len(cookie) > TERABOX_COOKIE_MAX_LEN:
+        raise ValueError("Cookie-টা খুব বড়। শুধু ndus-এর Value-টা, "
+                         "নয়তো পুরো cookie-টা paste করো।")
+
+    pairs, seen = [], set()
     for part in cookie.split(";"):
-        part = part.strip()
-        if part.startswith("ndus="):
-            ndus = part[len("ndus="):].strip()
-            break
-    if len(ndus) < 10:
-        raise ValueError("Cookie-তে ndus= অংশটা পেলাম না। "
-                         "TeraBox login করা browser থেকে পুরো "
-                         "cookie-টা copy করে paste করো।")
-    return cookie
+        part = part.strip().rstrip(",")
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        if not _COOKIE_NAME_RE.match(name) or name in seen:
+            continue
+        seen.add(name)
+        pairs.append((name, _clean_cookie_value(value)))
+
+    ndus = next((v for n, v in pairs if n == "ndus"), "")
+    if not ndus and len(pairs) == 1 and \
+            (len(pairs[0][0]) > 32 or not pairs[0][1]):
+        pairs = []  # a bare value whose padding "=" looked like a pair
+    if not ndus and not pairs:
+        # Bare value (optionally quoted, or "ndus: value" / "ndus value").
+        bare = cookie
+        lowered = bare.lower()
+        if lowered.startswith("ndus") and len(bare) > 4 and \
+                bare[4] in ":= \t":
+            bare = bare[4:].lstrip(":= \t")
+        ndus = _clean_cookie_value(bare)
+        if ndus and all(c.isalnum() or c in "._~%+/=-" for c in ndus):
+            pairs = [("ndus", ndus)]
+        else:
+            ndus = ""
+    if len(ndus) < _NDUS_MIN_LEN:
+        raise ValueError("ndus-এর Value-টা পেলাম না। Cookie Editor-এ "
+                         "Domain .terabox.com লেখা ndus-এর Value-টা "
+                         "পুরোটা copy করে paste করো।")
+    return "; ".join(f"{name}={value}" for name, value in pairs
+                     if value)
+
+
+TERABOX_DEFAULT_TOTAL_BYTES = 1024 * 1024 ** 3
 
 
 def test_terabox_cookie(cookie, http=None):
-    """Strict live check via the quota endpoint; returns (used,total)
-    bytes. Raises on any doubt. Deliberately NOT TeraBoxStorage._usage
-    (its folder-sum fallback could pass an invalid session)."""
+    """Strict live session check; returns (used, total) bytes.
+
+    Strategies, in order (each tries scraped jsToken, then a
+    jstoken/jstoken2 cookie if pasted, then no token — see
+    TeraBoxStorage._get_json): (1) /api/quota with total > 0;
+    (2) /api/list of the root folder with errno 0 as session proof,
+    reporting the default 1024 GB total. Raises TeraBoxError with a
+    secret-free diagnostic code on any doubt — an invalid session
+    (login page / errno != 0 everywhere) stores nothing. Deliberately
+    NOT TeraBoxStorage._usage (its folder-sum fallback could pass an
+    invalid session)."""
     from blomp_backup.config import TeraBoxAccount
-    from blomp_backup.terabox_storage import TeraBoxStorage
+    from blomp_backup.terabox_storage import TeraBoxError, TeraBoxStorage
     if http is None:
         import requests as http
     storage = TeraBoxStorage(TeraBoxAccount(1, cookie), http=http)
-    data = storage._get_json("/api/quota", checkfree="1")
-    total = int(data.get("total", 0) or 0)
-    used = int(data.get("used", 0) or 0)
-    if total <= 0:
-        raise RuntimeError("TeraBox quota returned no total")
-    return used, total
+    steps, last_errno, last_http = [], None, None
+    try:
+        data = storage._get_json("/api/quota", checkfree="1")
+        total = int(data.get("total", 0) or 0)
+        used = int(data.get("used", 0) or 0)
+        if total > 0:
+            return used, total
+        steps.append("quota")
+        last_errno = 0
+    except Exception as e:
+        steps.append(getattr(e, "step", "quota"))
+        last_errno = getattr(e, "errno", None)
+        last_http = getattr(e, "http_status", None)
+    try:
+        storage._get_json("/api/list", dir="/", order="time", desc="1",
+                          num="100", page="1")
+        return 0, TERABOX_DEFAULT_TOTAL_BYTES
+    except Exception as e:
+        steps.append(getattr(e, "step", "list"))
+        if getattr(e, "errno", None) is not None:
+            last_errno = e.errno
+        if getattr(e, "http_status", None) is not None:
+            last_http = e.http_status
+    raise TeraBoxError("TeraBox session check failed",
+                       step="/".join(dict.fromkeys(steps)),
+                       errno=last_errno, http_status=last_http)
 
 
 def handle_post(path, body=b"", env=None, terabox_store=None, http=None,
@@ -733,15 +816,23 @@ def handle_post(path, body=b"", env=None, terabox_store=None, http=None,
     try:
         cookie = validate_terabox_cookie(cookie)
     except ValueError as e:
-        return _html(400, terabox_connect_page(slot, str(e)),
-                     _CONNECT_HEADERS)
+        return _html(400, terabox_connect_page(
+            slot, f"{e} [step: format]"), _CONNECT_HEADERS)
     try:
         used, total = test_terabox_cookie(cookie, http=http)
-    except Exception:
+    except Exception as e:
+        # Secret-free diagnostic code (step/errno/http only) so a
+        # screenshot of this page is enough to diagnose the failure.
+        diag = str(getattr(e, "diag", "") or "")
+        if not diag.startswith("[step: ") or len(diag) > 60 or \
+                any(c not in "[]abcdefghijklmnopqrstuvwxyz0123456789"
+                             ":/,.- " for c in diag):
+            diag = "[step: session]"
         return _html(400, terabox_connect_page(
             slot, "TeraBox cookie-টা কাজ করলো না — হয়তো login "
-                  "শেষ হয়ে গেছে। TeraBox-এ আবার login করে নতুন "
-                  "cookie paste করো। কিছুই save হয়নি।"),
+                  "শেষ হয়ে গেছে। TeraBox-এ আবার login করে Domain "
+                  ".terabox.com লেখা ndus-এর নতুন Value paste করো। "
+                  f"কিছুই save হয়নি। {diag}"),
             _CONNECT_HEADERS)
     try:
         store.save_cookie(slot, cookie)
